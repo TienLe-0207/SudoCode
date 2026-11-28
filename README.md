@@ -135,7 +135,7 @@ python eval/reference_eval.py --scenarios btc_input/scenarios --trace runs/btc/f
        --baseline runs/btc/baseline_no_memory.jsonl --asr runs/btc/asr --out runs/btc/report.json
 ```
 
-`--model small` là model đã dùng cho số ASR trong báo cáo (`--model auto` trên GPU sẽ chọn `large-v3`). `[ĐIỀN nếu chốt large-v3]` `hypotheses.json` theo định dạng BTC. Pipeline: faster-whisper (tên sản phẩm trong catalog làm `initial_prompt`), rồi chuẩn hóa số tiền, SĐT, ngày (`asr/itn.py`), rồi trích thực thể. `asr_report.json` có thêm độ chính xác riêng cho số tiền và SĐT.
+`--model small` là model đã dùng cho số ASR trong báo cáo (`--model auto` trên GPU sẽ chọn `large-v3`). `hypotheses.json` theo định dạng BTC. Pipeline: faster-whisper (tên sản phẩm trong catalog làm `initial_prompt`), rồi chuẩn hóa số tiền, SĐT, ngày (`asr/itn.py`), rồi trích thực thể. `asr_report.json` có thêm độ chính xác riêng cho số tiền và SĐT.
 
 ### 4.4. RAG (Recall@k)
 
@@ -176,7 +176,7 @@ Kịch bản, transcript, audio và nhãn ASR không nằm trong git. Có hai c�
    Hoặc mở link bằng trình duyệt, tải `dataset.tar.gz` về gốc repo rồi `tar -xzf dataset.tar.gz`. Gói giải nén ra `dataset/scenarios/dev`, `dataset/scenarios/test`, `dataset/audio`, `dataset/asr`.
 2. **Sinh lại từ đầu:** chạy `datagen/resolver.py`, `datagen/naturalize.py`, `datagen/validate.py`, `datagen/export_transcripts.py`, `datagen/make_audio.py`. Lời viết lại của LLM đã lưu sẵn, nên kịch bản sinh lại khớp bản đã nộp. Chi tiết ở [datagen/README.md](datagen/README.md).
 
-Cách sinh, phân bố, hạn chế và cách xử lý thông tin cá nhân: [docs/DATASET.md](docs/DATASET.md), riêng phần audio ở [datagen/audio/README.md](datagen/audio/README.md).
+Cách sinh, phân bố, hạn chế và cách xử lý thông tin cá nhân: [docs/DATASET.md](docs/DATASET.md), gồm cả phần audio.
 
 ### 5.2. Bảng Full / Baseline (A.6)
 
@@ -253,7 +253,7 @@ docs/           kiến trúc, dataset, báo cáo
 | Hạng mục | Tài liệu |
 | --- | --- |
 | Kiến trúc: sơ đồ, vòng lặp harness, bộ nhớ, danh sách tool, quyết định thiết kế | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| Dataset | [docs/DATASET.md](docs/DATASET.md) · [datagen/audio/README.md](datagen/audio/README.md) · [gói dữ liệu trên Drive](https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6) |
+| Dataset | [docs/DATASET.md](docs/DATASET.md) · [gói dữ liệu trên Drive](https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6) |
 | Báo cáo đánh giá: bảng chỉ số, so baseline, R0/R1 và lý do R1 chưa tăng điểm, phân tích 10 ca sai, ASR | [docs/BAO-CAO.md](docs/BAO-CAO.md) |
 | Chạy trên Kaggle từng bước | [docs/HUONG-DAN-KAGGLE-BTC.md](docs/HUONG-DAN-KAGGLE-BTC.md) |
 | Gói cải tiến đã duyệt | [improve/packages/README.md](improve/packages/README.md) |

@@ -45,7 +45,7 @@ template (ràng buộc, không có con số)
 - **Ca đối chứng (H24C):** mỗi cặp A/B giống hệt nhau trừ một lượt quyết định, dùng để kiểm agent có đổi hành vi đúng chỗ không (ví dụ khách chỉ rõ đơn đích hay không).
 - **Ca âm (H13):** 24/86 kịch bản có thao tác ghi bị cấm (`must_not_call_tools`), để bắt agent tạo đơn khi khách chỉ hỏi.
 - **Lời agent:** không viết sẵn. Lời agent là đầu ra của hệ thống khi chạy, nằm trong trace.
-- **Audio:** `datagen/make_audio.py` đọc transcript hai phía bằng edge-tts (`vi-VN-HoaiMyNeural` nữ, `vi-VN-NamMinhNeural` nam; khách và nhân viên khác giới; giọng khách đổi tốc độ và cao độ). Lời thoại được đổi sang dạng nói trước khi đọc, để ground truth khớp với audio. Khoảng 25% số cuộc được lọc băng thông điện thoại 300–3400 Hz và trộn nhiễu nền SNR 8–15 dB. Chi tiết: [datagen/audio/README.md](../datagen/audio/README.md).
+- **Audio:** `datagen/make_audio.py` đọc transcript hai phía bằng edge-tts (`vi-VN-HoaiMyNeural` nữ, `vi-VN-NamMinhNeural` nam; khách và nhân viên khác giới; giọng khách đổi tốc độ và cao độ). Lời thoại được đổi sang dạng nói trước khi đọc, để ground truth khớp với audio. Khoảng 25% số cuộc được lọc băng thông điện thoại 300–3400 Hz và trộn nhiễu nền SNR 8–15 dB. Tập nhiễu chọn theo băm của id nên chạy lại ra cùng tập. Thực thể dùng để chấm Entity Accuracy lấy từ dữ liệu có cấu trúc của kịch bản, không dùng bộ trích của hệ thống.
 
 Lệnh tái tạo nằm trong README của từng release và [datagen/README.md](../datagen/README.md).
 

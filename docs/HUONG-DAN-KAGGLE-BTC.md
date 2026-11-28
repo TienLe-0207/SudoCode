@@ -49,9 +49,8 @@ print("đã nạp khóa:", [k for k in ("DEEPSEEK_API_KEY", "TYPESAFE_API_KEY") 
 **Cell 2. Lấy repo** vào `/kaggle/working`. Không chạy trong `/kaggle/input` vì thư mục đó chỉ đọc.
 
 ```python
-!git clone <ĐIỀN link repo> /kaggle/working/repo
+!git clone https://github.com/buidong941-ship-it/SudoCode.git /kaggle/working/repo
 %cd /kaggle/working/repo
-!git checkout <ĐIỀN tag nộp>
 !cp .env.example .env
 ```
 
@@ -88,7 +87,7 @@ Suite tự bật vLLM, chạy hai cấu hình, gọi `eval/reference_eval.py` g�
     --asr /kaggle/working/out/btc/asr --out /kaggle/working/out/btc/report_asr.json
 ```
 
-`--model small` là model đã dùng cho số ASR trong báo cáo. `[ĐIỀN nếu chốt large-v3]`
+`--model small` là model đã dùng cho số ASR trong báo cáo.
 
 ## 3. Kết quả
 
