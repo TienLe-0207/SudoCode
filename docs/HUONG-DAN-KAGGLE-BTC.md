@@ -112,7 +112,9 @@ Phiên tương tác có thể dừng khi đóng trình duyệt. Với lần ch�
 Tải gói dữ liệu của nhóm rồi chạy hai bộ dev/test:
 
 ```python
-!DRIVE_DATASET="https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6" bash scripts/data_fetch.sh
+!gdown --folder https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6 -O _download
+!tar -xzf "$(find _download -name dataset.tar.gz | head -1)"
+!ls dataset/scenarios/dev | wc -l; ls dataset/scenarios/test | wc -l     # 81 và 87 (kể cả file khóa hash)
 !python scripts/run_suite.py --sets dataset/scenarios/dev dataset/scenarios/test \
     --configs full baseline_no_memory --router jev --generator qwen --extractor hybrid --transport mcp \
     --tag r0 --out /kaggle/working/out/r0

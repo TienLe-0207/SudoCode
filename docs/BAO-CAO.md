@@ -117,8 +117,6 @@ faster-whisper `small` chạy local, tên sản phẩm trong catalog làm `initi
 | Bộ | WER | CER | Số tiền | SĐT | Toàn bộ thực thể |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | D01–D04 của BTC (audio TTS tự sinh, 4 hội thoại, khoảng 3,5 phút) | 15,9% (sạch 17,5%, nhiễu 11,4%) | 8,6% | 62,5% (5/8) | 0% (0/1) | 62,1% (18/29) |
-| Audio của nhóm, 120 file | `[ĐIỀN khi job ASR 120 file xong]` | | | | |
-
 Tốc độ: RTF 0,57 trên CPU Kaggle (khoảng 34 giây cho một phút audio).
 
 - Lỗi chủ yếu ở ASR: sai dấu và nghe nhầm âm ("ngân sách" → "ngưng sát"), từ đệm "ạ" → "à", tên riêng tiếng Anh.

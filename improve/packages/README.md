@@ -26,7 +26,7 @@ af727f46678d0a317d496f2b31ef8221dd0a0354762961ebf6063c90c6583b0c  approved/P-und
 
 ## Chạy lại
 
-Cài đặt như README mục 3 (Kaggle: [docs/HUONG-DAN-KAGGLE-BTC.md](../../docs/HUONG-DAN-KAGGLE-BTC.md)), tải dữ liệu của nhóm bằng `bash scripts/data_fetch.sh` rồi chạy từ thư mục gốc repo. Hai vòng dùng cùng code, model, tham số và bộ test. Chỉ khác biến `UNDERSTANDING_GUIDANCE_DIR`.
+Cài đặt như README mục 3 (Kaggle: [docs/HUONG-DAN-KAGGLE-BTC.md](../../docs/HUONG-DAN-KAGGLE-BTC.md)), tải dữ liệu của nhóm theo README mục 5.1 (thư mục Drive, giải nén ra `dataset/`) rồi chạy từ thư mục gốc repo. Hai vòng dùng cùng code, model, tham số và bộ test. Chỉ khác biến `UNDERSTANDING_GUIDANCE_DIR`.
 
 ```bash
 # R0: không nạp gói (mặc định của .env.example)

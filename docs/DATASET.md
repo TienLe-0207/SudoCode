@@ -79,7 +79,7 @@ Lệnh tái tạo nằm trong README của từng release và [datagen/README.md
 - **SĐT tổng hợp không trùng giữa các bộ**, kiểm khi đóng băng release.
 - **CCCD và số tài khoản** trong lời khách là số giả lập. Khi chạy, chúng bị che ngay khi nhận câu (`harness/textnorm.mask_pii`), không vào bộ nhớ, log hay lời agent. Trong audio, các số này đã bị che trước khi đọc.
 - **Khi gửi ra model ngoài** (DeepSeek, Jev), SĐT và địa chỉ được thay bằng mã `[SĐT_1]`, `[ĐỊA_CHỈ_1]` và ghép lại sau (`core/pii.py`). Bước viết lại lời khách bằng LLM cũng dùng cơ chế này.
-- Dữ liệu tham khảo thật duy nhất là bộ CSConDa (CC BY-NC 4.0), chỉ dùng 200 câu đã che PII để đo extractor, không đưa bộ gốc vào repo (xem file lịch sử).
+- Dữ liệu tham khảo thật duy nhất là bộ CSConDa (CC BY-NC 4.0), chỉ dùng 200 câu đã che PII để đo extractor, không đưa bộ gốc vào repo.
 
 ## 7. Lấy dữ liệu
 
@@ -98,8 +98,12 @@ dataset/
 ```
 
 ```bash
-bash scripts/data_pack.sh       # người nộp: đóng gói dataset/ → _upload/dataset.tar.gz, tải lên Drive
-bash scripts/data_fetch.sh      # người chạy: điền DRIVE_DATASET trong .env, tải và giải nén về dataset/
+# người nộp: đóng gói dataset/ → _upload/dataset.tar.gz rồi tải lên thư mục Drive ở trên
+bash scripts/data_pack.sh
+# người chạy: tải cả thư mục Drive và giải nén ở gốc repo
+pip install gdown
+gdown --folder https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6 -O _download
+tar -xzf "$(find _download -name dataset.tar.gz | head -1)"
 ```
 
 Chạy hai bộ thành hai `--sets` riêng (`dataset/scenarios/dev dataset/scenarios/test`). Không trỏ thẳng `dataset/scenarios`: loader đọc cả thư mục con nên hai bộ sẽ bị gộp làm một.

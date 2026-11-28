@@ -166,7 +166,14 @@ Thử nhanh không cần khóa API, chỉ để kiểm luồng chứ không dùn
 
 Kịch bản, transcript, audio và nhãn ASR không nằm trong git. Có hai cách lấy:
 
-1. **Tải gói đã sinh** (khuyến nghị, ra đúng bộ đã dùng trong báo cáo): đặt link vào `DRIVE_DATASET` trong `.env`, rồi chạy `bash scripts/data_fetch.sh`. Gói giải nén ra `dataset/scenarios/dev`, `dataset/scenarios/test`, `dataset/audio`, `dataset/asr`. Link: `[ĐIỀN]`.
+1. **Tải gói đã sinh** (khuyến nghị, ra đúng bộ đã dùng trong báo cáo) từ thư mục Drive <https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6>, rồi giải nén ở thư mục gốc repo:
+   ```bash
+   pip install gdown
+   gdown --folder https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6 -O _download
+   tar -xzf "$(find _download -name dataset.tar.gz | head -1)"     # → dataset/
+   tar -xzf "$(find _download -name runs.tar.gz | head -1)"        # tùy chọn: trace và ROLLUP của báo cáo → runs/
+   ```
+   Hoặc mở link bằng trình duyệt, tải `dataset.tar.gz` về gốc repo rồi `tar -xzf dataset.tar.gz`. Gói giải nén ra `dataset/scenarios/dev`, `dataset/scenarios/test`, `dataset/audio`, `dataset/asr`.
 2. **Sinh lại từ đầu:** chạy `datagen/resolver.py`, `datagen/naturalize.py`, `datagen/validate.py`, `datagen/export_transcripts.py`, `datagen/make_audio.py`. Lời viết lại của LLM đã lưu sẵn, nên kịch bản sinh lại khớp bản đã nộp. Chi tiết ở [datagen/README.md](datagen/README.md).
 
 Cách sinh, phân bố, hạn chế và cách xử lý thông tin cá nhân: [docs/DATASET.md](docs/DATASET.md), riêng phần audio ở [datagen/audio/README.md](datagen/audio/README.md).
@@ -246,7 +253,7 @@ docs/           kiến trúc, dataset, báo cáo
 | Hạng mục | Tài liệu |
 | --- | --- |
 | Kiến trúc: sơ đồ, vòng lặp harness, bộ nhớ, danh sách tool, quyết định thiết kế | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| Dataset | [docs/DATASET.md](docs/DATASET.md) · [datagen/audio/README.md](datagen/audio/README.md) · gói dữ liệu `https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6` |
+| Dataset | [docs/DATASET.md](docs/DATASET.md) · [datagen/audio/README.md](datagen/audio/README.md) · [gói dữ liệu trên Drive](https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6) |
 | Báo cáo đánh giá: bảng chỉ số, so baseline, R0/R1 và lý do R1 chưa tăng điểm, phân tích 10 ca sai, ASR | [docs/BAO-CAO.md](docs/BAO-CAO.md) |
 | Chạy trên Kaggle từng bước | [docs/HUONG-DAN-KAGGLE-BTC.md](docs/HUONG-DAN-KAGGLE-BTC.md) |
 | Gói cải tiến đã duyệt | [improve/packages/README.md](improve/packages/README.md) |
