@@ -87,3 +87,6 @@ out_v3/
 /scripts/agent_bridge.ps1
 # Đề xuất FAQ/exemplar/playbook của vòng cải tiến cũ (IMPROVE_DIR tắt trong cấu hình nộp)
 /improve/approved/*.json
+/BTC-cap-nhat-11-2026-v2/
+/Hướng dẫn cài đặt và chạy SUDO CODE.md
+/reference.md
