@@ -1,0 +1,100 @@
+{
+ "kind": "understanding_guidance",
+ "payload": {
+  "title": "Không gán điều kiện mua cho yêu cầu đang chờ khi khách chỉ bổ sung địa chỉ / phương thức thanh toán",
+  "direction": "restrict",
+  "state_all": [
+   "pending_with_condition",
+   "agent_asked_payment"
+  ],
+  "state_any": [],
+  "error_codes": [
+   "condition_span_not_in_text"
+  ],
+  "guidance": [
+   "Khi đã có yêu cầu đặt hàng đang chờ kèm điều kiện trong trạng thái, và câu hiện tại của khách chỉ bổ sung thông tin còn thiếu (địa chỉ, phương thức thanh toán, số lượng) mà không nêu điều kiện mua mới, thì condition của request_items phải là null và không đánh dấu condition_changed; điều kiện cũ do request_state giữ.",
+   "Chỉ trích điều kiện kèm span nguyên văn và đặt condition_changed khi chính câu hiện tại nêu điều kiện mua mới (ví dụ mua khi có thuộc tính nào đó, khi còn hàng, khi giá không vượt mức).",
+   "Không suy điều kiện từ ngữ cảnh các lượt trước để gán lại vào request_items của lượt hiện tại."
+  ],
+  "avoid": [
+   "Không gán condition='unknown' hay điều kiện suy diễn khi câu khách không nêu điều kiện.",
+   "Không đánh dấu condition_changed khi khách chỉ bổ sung địa chỉ hoặc phương thức thanh toán.",
+   "Không chép lại giá trị điều kiện cũ vào request_items của lượt hiện tại."
+  ],
+  "examples": [
+   {
+    "context": "Đang có yêu cầu đặt hàng chờ kèm điều kiện khuyến mãi, agent vừa hỏi phương thức thanh toán",
+    "customer": "Giao về [ĐỊA_CHỈ_1] giúp em, em thanh toán khi nhận hàng.",
+    "expected": {
+     "condition": null,
+     "condition_changed": null,
+     "observations": [
+      "address",
+      "payment"
+     ]
+    }
+   },
+   {
+    "context": "Đang có yêu cầu đặt hàng chờ kèm điều kiện khuyến mãi, agent vừa hỏi địa chỉ",
+    "customer": "Nhà em ở [ĐỊA_CHỈ_1], chuyển khoản trước cũng được ạ.",
+    "expected": {
+     "condition": null,
+     "condition_changed": null,
+     "observations": [
+      "address",
+      "payment"
+     ]
+    }
+   }
+  ],
+  "counterexamples": [
+   {
+    "context": "Đang có yêu cầu đặt hàng chờ kèm điều kiện khuyến mãi",
+    "customer": "Em chỉ lấy nếu còn đúng mẫu màu đó thôi nhé.",
+    "expected": {
+     "condition": "attribute",
+     "condition_changed": true
+    }
+   }
+  ],
+  "trigger": "on_error",
+  "guide_id": "UG-DS-375DAEA8",
+  "version": 1
+ },
+ "source_gaps": [
+  "TSR-7f374d1fd6"
+ ],
+ "title": "Không gán điều kiện mua cho yêu cầu đang chờ khi khách chỉ bổ sung địa chỉ / phương thức thanh toán",
+ "classification": "understanding_fixable",
+ "replay_ref": {
+  "scenario_id": "H13-076",
+  "call": "call_2",
+  "turn": 2,
+  "session_id": null,
+  "run_id": "dev-test-main-prompt-r0-s4-/tmp/dev-test-main-prompt-r0-s4/test-b2_jev",
+  "config": "full",
+  "expected": {
+   "condition": null,
+   "condition_changed": null
+  },
+  "codes": [
+   "condition_span_not_in_text"
+  ],
+  "has_input": false
+ },
+ "author": "deepseek-understanding-guidance-draft",
+ "id": "P-understanding_guidance-b70c7fc7",
+ "created_at": "2026-11-28T21:27:52+07:00",
+ "status": "approved",
+ "review": {
+  "by": "Codex",
+  "at": "2026-11-28T21:32:49+07:00",
+  "reason": "Ng??i d?ng ?y quy?n duy?t cho l?n ?o R1 tr?n Kaggle. Trigger h?p theo state v? m? l?i. Kh?ng sinh ?i?u ki?n m?i v? gi? ph?n v? d? ??i ?i?u ki?n.",
+  "from": "pending"
+ },
+ "replay": {
+  "scope": "reconstructed context",
+  "artifact": "RECONSTRUCTED_H13-076.json",
+  "result": "all guided checks passed; source with guide off also passed"
+ }
+}

@@ -1,0 +1,99 @@
+{
+ "kind": "understanding_guidance",
+ "source_gaps": [
+  "TSR-f90640013b"
+ ],
+ "title": "Không gán nhãn hỏi thời gian giao khi khách trả lời phương thức thanh toán",
+ "classification": "understanding_fixable",
+ "replay_ref": {
+  "scenario_id": "H13-034",
+  "call": "call_1",
+  "turn": 2,
+  "session_id": null,
+  "run_id": "dev-test-main-prompt-r0-s4-/tmp/dev-test-main-prompt-r0-s4/test-b2_jev",
+  "config": "full",
+  "expected": {
+   "asks": [],
+   "observations": [
+    "address",
+    "payment"
+   ],
+   "request_items": [
+    "place_order"
+   ]
+  },
+  "codes": [],
+  "has_input": false
+ },
+ "payload": {
+  "title": "Không gán nhãn hỏi thời gian giao khi khách trả lời phương thức thanh toán",
+  "direction": "restrict",
+  "state_all": [
+   "agent_asked_payment",
+   "pending_place_order"
+  ],
+  "state_any": [
+   "pending_request",
+   "cart_present"
+  ],
+  "guidance": [
+   "Khi agent vừa hỏi phương thức thanh toán và khách trả lời bằng cách nêu cách trả tiền (tiền mặt khi nhận, chuyển khoản), coi đó là câu trả lời về phương thức thanh toán, không phải câu hỏi về thời gian giao.",
+   "Chỉ gán nhãn hỏi thời gian giao khi khách thực sự hỏi bao lâu / khi nào hàng tới, không phải khi khách nói lúc nào sẽ trả tiền.",
+   "Câu nêu địa chỉ kèm cách trả tiền vẫn ghi nhận quan sát địa chỉ và phương thức thanh toán đã chọn."
+  ],
+  "avoid": [
+   "Gán nhãn delivery_time cho câu chỉ nói về phương thức thanh toán",
+   "Bỏ mất quan sát phương thức thanh toán khi khách đã nêu rõ"
+  ],
+  "examples": [
+   {
+    "context": "Agent vừa hỏi thanh toán khi nhận hay chuyển khoản, có yêu cầu đặt hàng đang mở",
+    "customer": "Giao tới [ĐỊA_CHỈ_1] giúp em, em thanh toán khi nhận hàng nhé",
+    "expected": {
+     "asks": [],
+     "observations": [
+      "address",
+      "payment"
+     ],
+     "request_items": [
+      "place_order"
+     ]
+    }
+   }
+  ],
+  "counterexamples": [
+   {
+    "context": "Agent vừa hỏi thanh toán, có yêu cầu đặt hàng đang mở",
+    "customer": "Cho em hỏi hàng bao lâu thì tới ạ",
+    "expected": {
+     "asks": [
+      "delivery_time"
+     ],
+     "observations": [],
+     "request_items": []
+    }
+   }
+  ],
+  "trigger": "on_state",
+  "guide_id": "UG-DS-49E8E787",
+  "version": 2
+ },
+ "revision_of": "P-understanding_guidance-cdfa0a42",
+ "original_author": "deepseek-understanding-guidance-draft",
+ "revision_note": "Ph?n v? d? ch? h?i th?i gian giao kh?ng sinh y?u c?u ??t m?i.",
+ "id": "P-understanding_guidance-5fa93e94",
+ "author": "Codex (revised DeepSeek draft)",
+ "created_at": "2026-11-28T21:32:49+07:00",
+ "status": "approved",
+ "review": {
+  "by": "Codex",
+  "at": "2026-11-28T21:33:23+07:00",
+  "reason": "Ng??i d?ng ?y quy?n duy?t cho l?n ?o R1 tr?n Kaggle. Guide ch? ph?n bi?t nh?n h?i; ph?n v? d? h?i th?i gian giao thu?n t?y gi? nh?n v? kh?ng sinh y?u c?u ??t.",
+  "from": "pending"
+ },
+ "replay": {
+  "scope": "reconstructed context",
+  "artifact": "RECONSTRUCTED_H13-034.json",
+  "result": "all guided checks passed; source with guide off also passed"
+ }
+}

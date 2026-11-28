@@ -1,0 +1,13 @@
+{
+ "kind": "understanding_guidance",
+ "schema": "understanding_guidance/1",
+ "name": "test-main-prompt-dev-r1",
+ "approved_hash": "82c4bae8913871bf",
+ "n": 2,
+ "by": "Codex",
+ "at": "2026-11-28T21:33:23+07:00",
+ "ids": [
+  "P-understanding_guidance-5fa93e94",
+  "P-understanding_guidance-b70c7fc7"
+ ]
+}
