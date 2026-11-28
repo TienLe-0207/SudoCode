@@ -61,7 +61,7 @@ def report(rows, p95, warmup):
     offline = [(r.get("call_brief_offline") or {}).get("ms") for r in turns if r.get("call_brief_offline")]
     audit = {}
     for r in turns:
-        st = r.get("audit_status") or "missing"
+        st = (r.get('audit') or {}).get('status') or r.get("audit_status") or "missing"
         audit[st] = audit.get(st, 0) + 1
     emit_bad = sum(1 for r in turns if r.get("emit_check") and not (r["emit_check"].get("received") and r["emit_check"].get("sha_match")))
     n = len(kept)

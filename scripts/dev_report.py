@@ -158,11 +158,9 @@ def api_errors(rows):
             c["jev_planner"] += 1
             err = next((d.get("error") for d in lp.get("decisions") or [] if d.get("error")), None)
             ex.append({"type": "jev_planner", "where": f"{r.get('scenario_id')}/{r.get('call')}/t{r.get('turn')}", "error": str(err)[:160]})
-        st = r.get("audit_status")
-        if st in ("error", "timeout", None, "pending"):
+        st = (r.get('audit') or {}).get('status') or r.get("audit_status")
+        if st in ("error", "timeout", None, "pending", "partial", "unavailable"):
             c[f"audit_{st or 'missing'}"] += 1
-        elif st == "ok" and (r.get("audit") or {}).get("status") in ("partial", "unavailable"):
-            c[f"audit_{r['audit']['status']}"] += 1
         g = (r.get("guardrail") or {}).get("action")
         fb = " ".join(str(x) for x in ((r.get("router") or {}).get("fallback"), (r.get("extractor") or {}).get("fallback")) if x)
         if g == "llm_error_template" or any(s in fb for s in ("Connection", "Timeout", "APIStatusError", "InternalServerError", "JSONDecodeError")):
