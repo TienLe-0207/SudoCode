@@ -1,483 +1,240 @@
-# Kiến trúc hệ thống — Harness Agent Call Center (Vòng 1)
+# Kiến trúc hệ thống: Harness Agent Call Center (Vòng 1)
 
-Tài liệu thiết kế: dữ liệu được lưu ở đâu, harness xử lý một lượt thoại như thế nào, và file đi từ đâu đến đâu, từ dữ liệu BTC tới bảng A.6.
-Mọi định dạng vào/ra bám theo `schemas/` của BTC: `trace_log`, `call_brief`, `handoff_brief`, `tools`.
-
----
-
-## 1. Tổng quan
+Tài liệu mô tả cấu hình đã dùng cho số liệu trong báo cáo (`ARCH=target`, `PLANNER_VARIANT=b2_jev`, `B2_TWO_TIER=1`; cờ đầy đủ ở [.env.example](../.env.example)). Mọi định dạng vào/ra bám theo `schemas/` của BTC: `trace_log`, `call_brief`, `handoff_brief`, `tools`. 
+## 1. Sơ đồ hệ thống
 
 ```mermaid
 flowchart LR
   subgraph IN[Đầu vào]
-    SC[Kịch bản<br/>test_set / datagen/out]
-    AU[Audio .wav]
+    SC[Kịch bản JSON<br/>bộ test / bộ của nhóm]
     UI[Web UI chat]
+    AU[File ghi âm]
   end
-  subgraph CORE[Harness]
-    NORM[Perceive<br/>chuẩn hóa + ITN + mask PII]
-    BRIEF[Call Brief builder]
-    LOOP[Agent loop<br/>retrieve → plan → tool → observe]
-    GR[Guardrails<br/>pre/post]
-    EXT[Extractor<br/>questions / claims / facts]
-    MW[Memory writer]
+  AU --> ASR[ASR local<br/>faster-whisper + ITN] --> PER
+  SC --> LD[loader<br/>ẩn đáp án] --> PER
+  UI --> PER
+  subgraph H[Harness: CallSession]
+    PER[Perceive<br/>teencode, ngày tương đối, che CCCD/STK]
+    BR[Call Brief]
+    UND[Bộ hiểu<br/>DeepSeek Flash]
+    RS[request_state<br/>vòng đời yêu cầu]
+    PL[Planner B2<br/>Jev chọn bước]
+    PR[plan_primitives<br/>hành động nguyên tử + cổng ghi]
+    RE[Renderer<br/>câu dựng từ bằng chứng]
+    GR[Guardrails]
+    AUD[Audit<br/>questions: Jev, claims: DeepSeek]
   end
-  subgraph MCP[MCP servers]
-    MM[mcp-memory]
-    MC[mcp-commerce<br/>crm · catalog · tồn kho · giá/KM · đơn · hẹn gọi lại · chuyển máy]
-    MK[mcp-knowledge<br/>dự kiến M2]
+  subgraph MCP[MCP servers, stdio]
+    MC[mcp-commerce<br/>bọc eval/mock_tools.py]
+    MM[mcp-memory<br/>bọc harness/memory.py]
   end
-  subgraph STORE[Lưu trữ]
-    DB[(SQLite<br/>memory.db)]
-    VEC[(Chroma<br/>vectors)]
-    BTC[(Dữ liệu BTC<br/>chỉ đọc)]
-  end
-  subgraph OUT[Đầu ra]
-    TR[trace.jsonl]
-    HY[asr/hypotheses.json]
-    RR[rag_results.json]
-    RP[report.json + bảng A.6]
-  end
-  SC --> NORM
-  UI --> NORM
-  AU --> ASR[faster-whisper / PhoWhisper] --> NORM
-  ASR --> HY
-  NORM --> BRIEF --> LOOP
-  LOOP <--> GR
-  LOOP <--> MCP
-  LOOP --> EXT --> MW --> MM
+  DB[(SQLite / Postgres)]
+  POL[(policy/ 99 chunk<br/>BM25 + bge-m3)]
+  PER --> BR --> UND --> RS --> PL --> PR
+  PR <--> MC
+  BR <--> MM
+  PR --> RE --> GR --> AUD --> TR[trace.jsonl]
+  RE <--> POL
   MM <--> DB
-  MM <--> VEC
-  MK <--> VEC
-  MC <--> BTC
-  MO <--> BTC
-  MO <--> DB
-  EXT --> TR --> EV[eval/reference_eval.py] --> RP
-  HY --> EV
-  RR --> EV
+  RS -. ghi fact, phiên .-> MM
+  TR --> EV[eval/reference_eval.py<br/>bảng A.6]
 ```
 
-Nguyên tắc xuyên suốt:
-1. **Giá / KM / tồn kho chỉ đến từ tool.** Các tool bọc `eval/mock_tools.py` (logic tham chiếu của BTC). LLM không bao giờ tự sinh con số.
-2. **Bộ nhớ là dữ liệu có cấu trúc + nguồn gốc**, không phải lịch sử chat nhồi vào prompt. Mỗi fact biết nó đến từ cuộc gọi, lượt nào, đã bị thay bởi giá trị nào, hết hạn khi nào.
-3. **Baseline và full dùng chung code.** Chúng chỉ khác nhau ở cờ `memory_read`, đúng điều kiện ở mục A.6 của đề.
+Ba nguyên tắc xuyên suốt:
 
----
+1. **Giá, khuyến mãi, tồn kho, mã đơn chỉ đến từ tool.** Tool bọc `eval/mock_tools.py` của BTC. Không model nào sinh con số. Câu chứa số do code dựng từ kết quả tool (renderer), guardrail chặn mọi số tiền không có nguồn.
+2. **Model hiểu, code quyết định ghi.** DeepSeek đọc câu khách, Jev chọn bước kế tiếp trong danh mục đóng. Mọi thao tác ghi (tạo đơn, sửa đơn, hẹn gọi lại, chuyển máy) đi qua cổng kiểm bằng chứng bằng code.
+3. **Full và Baseline dùng chung code.** Chỉ khác cờ đọc bộ nhớ của phiên trước. Baseline vẫn ghi bộ nhớ, để trace có `memory_writes` như nhau.
 
-## 2. Phân loại dữ liệu và nơi lưu
+## 2. Vòng lặp harness
 
-| Loại dữ liệu | Ví dụ | Tính chất | Lưu ở | Ai ghi |
-|---|---|---|---|---|
-| Dữ liệu BTC | `catalog/*.json`, `policy/*.md`, `crm_seed.json` | tĩnh, chỉ đọc | file gốc trong repo | không ai |
-| Trạng thái nghiệp vụ mock | đơn tạo mới, lịch gọi lại, ticket chuyển máy | thay đổi trong phiên chạy | SQLite `orders`, `callbacks`, `handoffs` | mcp-crm-order |
-| Working memory | slot đang chờ xác nhận, giỏ hàng tạm, bước hiện tại | sống trong 1 cuộc gọi | RAM (`CallState`) + snapshot `turns.state_json` | harness |
-| Episodic memory | "Cuộc 1 (15/10): tư vấn AP-Y 5,2tr, chờ hỏi chồng" | 1 bản ghi / cuộc gọi | SQLite `sessions` + vector `episodes` | memory writer (cuối cuộc) |
-| Profile memory | phòng 25 m², có con nhỏ, size 41, địa chỉ | bền, có thể bị thay, có TTL | SQLite `facts` | memory writer (mỗi lượt) |
-| Cam kết / báo giá | đã báo AP-Y 5.200.000đ kèm GIFT-FILTER | có hạn theo KM | SQLite `quotes` | memory writer (khi tool trả giá) |
-| Semantic / KB | 99 chunk `[XX-nn]` của `policy/` | tĩnh, có phiên bản | Chroma `policy_chunks` (+ metadata hiệu lực) | script index |
-| PII thật | CCCD, STK, SĐT đầy đủ | nhạy cảm | SQLite `pii_vault` (tách bảng, chỉ mcp-crm-order đọc) | perceive/masker |
-| Log chấm điểm | từng lượt agent | append-only | `runs/<run_id>/trace.jsonl` | trace writer |
-| Cải tiến | knowledge gap, exemplar, bài học, đề xuất sửa | cần người duyệt | SQLite `improvements` + `kb_overrides/*.md` | vòng cải tiến |
-
-**Vì sao chọn SQLite + Chroma:** chạy local không cần server, một file dễ reset (mỗi kịch bản một bản sạch), SQL đủ cho truy vấn "fact hiện hành của khách X", còn Chroma lo tìm kiếm ngữ nghĩa. Sau này muốn mở rộng thì SQLite → Postgres + pgvector giữ nguyên schema (tiêu chí 7).
-
----
-
-## 3. Schema SQLite (`memory.db`)
-
-```sql
--- ---------- danh tính (identity resolution: SĐT / Zalo / FB, ca chung SĐT)
-CREATE TABLE customers (
-  customer_id   TEXT PRIMARY KEY,          -- C001… (CRM seed) hoặc N… (khách mới)
-  name          TEXT, honorific TEXT, region TEXT,
-  status        TEXT DEFAULT 'active',     -- active | deletion_requested | deleted
-  created_at    TEXT
-);
-CREATE TABLE identities (                  -- 1 khách nhiều định danh; 1 SĐT có thể thuộc ≥2 khách
-  kind          TEXT CHECK (kind IN ('phone','zalo_id','fb_id')),
-  value         TEXT,
-  customer_id   TEXT REFERENCES customers,
-  verified      INTEGER DEFAULT 0,         -- đã xác nhận bằng lời ("chị là Dung")
-  PRIMARY KEY (kind, value, customer_id)
-);
-
--- ---------- episodic
-CREATE TABLE sessions (
-  session_id    TEXT PRIMARY KEY,          -- <scenario>:<call> khi chạy eval
-  customer_id   TEXT REFERENCES customers,
-  channel       TEXT, channel_identity TEXT,
-  started_on    TEXT,                      -- ngày của cuộc gọi (tham số `on`)
-  outcome       TEXT,                      -- hen_goi_lai | chot_don | tu_choi | chuyen_may | khac
-  summary       TEXT,                      -- tóm tắt episodic (precompute cuối cuộc)
-  blockers_json TEXT, next_action TEXT
-);
-CREATE TABLE turns (
-  session_id    TEXT REFERENCES sessions, turn INTEGER,
-  customer_text_masked TEXT, agent_text TEXT,
-  input_mode    TEXT,                      -- clean | asr_transcript | chat_teencode
-  state_json    TEXT,                      -- snapshot working memory sau lượt
-  PRIMARY KEY (session_id, turn)
-);
-
--- ---------- profile (fact có nguồn gốc, thay thế, TTL)
-CREATE TABLE facts (
-  fact_id       INTEGER PRIMARY KEY,
-  customer_id   TEXT REFERENCES customers,
-  slot          TEXT,                      -- room_area_m2, budget_vnd, size, color, address, product_interest…
-  value_json    TEXT,
-  confidence    REAL,                      -- 1.0 khách nói rõ / 0.6 suy ra / 0.3 từ ASR nhiễu
-  source        TEXT,                      -- "call_1#turn3" (provenance)
-  session_id    TEXT REFERENCES sessions,
-  valid_from    TEXT,                      -- ngày ghi
-  expires_on    TEXT,                      -- TTL theo slot (bảng 3.1)
-  superseded_by INTEGER REFERENCES facts,  -- khách đổi ý → trỏ sang fact mới, không xóa
-  status        TEXT DEFAULT 'current'     -- current | superseded | expired | disputed | deleted
-);
-CREATE INDEX facts_current ON facts(customer_id, slot) WHERE status = 'current';
-
--- ---------- báo giá / cam kết (để phát hiện KM hết hạn, giá đổi)
-CREATE TABLE quotes (
-  quote_id      INTEGER PRIMARY KEY,
-  customer_id   TEXT, session_id TEXT,
-  sku           TEXT,                      -- variant_sku nếu có
-  role          TEXT,                      -- advised | alternative | chosen  (bài học D01: AP-Y vs AP-X)
-  list_price_vnd INTEGER, final_price_vnd INTEGER,
-  promo_code    TEXT, promo_end TEXT,
-  quoted_on     TEXT, channel TEXT
-);
-
--- ---------- trạng thái nghiệp vụ mock (thay cho dict trong RAM của mock_tools)
-CREATE TABLE orders    (order_id TEXT PRIMARY KEY, customer_id TEXT, sku TEXT, qty INTEGER, price_vnd INTEGER,
-                        promo_code TEXT, payment TEXT, address_masked TEXT, status TEXT, created_on TEXT, eta TEXT);
-CREATE TABLE callbacks (callback_id TEXT PRIMARY KEY, customer_id TEXT, callback_at TEXT, moved_from TEXT, note TEXT);
-CREATE TABLE handoffs  (ticket_id TEXT PRIMARY KEY, session_id TEXT, brief_json TEXT, created_at TEXT);
-
--- ---------- PII (tách riêng; log/prompt chỉ thấy token)
-CREATE TABLE pii_vault (token TEXT PRIMARY KEY, customer_id TEXT, kind TEXT, value_enc TEXT);
-
--- ---------- vòng cải tiến (có người duyệt)
-CREATE TABLE improvements (
-  id INTEGER PRIMARY KEY, kind TEXT,       -- knowledge_gap | exemplar | lesson | playbook
-  payload_json TEXT, source_run TEXT, source_ref TEXT,
-  status TEXT DEFAULT 'pending',           -- pending | approved | rejected | rolled_back
-  reviewer TEXT, decided_at TEXT
-);
-```
-
-### 3.1 Quy tắc ghi bộ nhớ (memory policy)
-
-| Slot | Ghi khi | TTL | Ghi chú |
-|---|---|---|---|
-| `room_area_m2`, `has_children`, `household_size` | khách nói rõ | 12 tháng | profile bền |
-| `budget_vnd` | khách nói | 3 tháng | ý định mua nguội nhanh |
-| `size`, `color` | khách chốt | 6 tháng | đổi ý → `supersede` |
-| `address` | khách đọc / xác nhận | 6 tháng | quá TTL → hỏi **xác nhận**, không hỏi mở (T10) |
-| `product_interest` / `quotes` | tool trả giá | tới `promo_end` | hết hạn → `stale_warnings` trong brief |
-| `blocker` | khách nêu ("hỏi chồng") | tới cuộc sau | đóng khi khách báo đã giải quyết |
-| CCCD / STK | **không bao giờ** ghi vào `facts` | — | chỉ vào `pii_vault`, trace chỉ có token |
-| câu xã giao, ý kiến chủ quan | không ghi | — | tránh nhồi rác |
-
-Thao tác ghi đúng như `memory_writes` trong trace: `{"key","value","op":"set|supersede|delete","source":"call_1#turn3","customer_id"}`.
-- **Khách đổi ý:** fact cũ chuyển `superseded`, `superseded_by` trỏ sang fact mới. Không bao giờ có hai giá trị `current` cho cùng một slot.
-- **Chung SĐT (T11):** mọi lệnh ghi phải có `customer_id` đã xác định. Nếu `crm.get_customer` trả `ambiguous` thì chưa ghi, agent phải hỏi xác nhận danh tính trước.
-- **Chống đầu độc:** nếu giá trị mới mâu thuẫn với nguồn đáng tin hơn (ví dụ khách nói "hôm trước em báo 4 triệu" trong khi `quotes` ghi 5,2 triệu), đánh dấu `disputed` và kiểm lại bằng tool, không ghi đè.
-- **Yêu cầu xóa dữ liệu (T17):** `customers.status = deletion_requested`, xóa `facts` và `pii_vault` của khách đó, trace ghi `profile_state`.
-
-### 3.2 Vector store (Chroma)
-
-| Collection | Nội dung | Metadata | Dùng cho |
-|---|---|---|---|
-| `policy_chunks` | 99 chunk `[XX-nn]` | `doc`, `chunk_id`, `effective_from/to`, `restricted` (tài liệu NỘI BỘ), `superseded_doc` | RAG, Recall@k, version conflict |
-| `episodes` | tóm tắt từng session | `customer_id`, `date`, `outcome` | tìm phiên liên quan khi lịch sử dài |
-| `exemplars` | cuộc gọi chốt thành công đã duyệt | `persona`, `objection`, `category` | few-shot (Exemplar Bank) |
-
-Chunk có `restricted=true` (giá nhập, nhà cung cấp) **chỉ** được trả cho câu hỏi về ngày hàng về, và không bao giờ đi vào lời agent (guardrail kiểm lại ở đầu ra).
-
----
-
-## 4. Kiến trúc harness
-
-### 4.1 Thành phần
-
-```
-harness/
-  loader.py         # đọc kịch bản → CHỈ lộ lượt khách, kênh, ngày; ẩn facts_established/ground_truth/success_if/_meta
-  perceive.py       # chuẩn hóa teencode/không dấu, ITN số tiền/SĐT/ngày tương đối, mask PII
-  identity.py       # SĐT/Zalo/FB → customer_id | ambiguous | new
-  brief.py          # Call Brief (schemas/call_brief.schema.json)
-  agent.py          # vòng lặp harness; planner bằng code chọn goal và gọi tool, LLM sinh lời thoại
-  guardrails.py     # pre-tool, post-response
-  extractor.py      # questions[] / claims[] / facts (regex + LLM, cấu hình được)
-  memory_writer.py  # memory policy mục 3.1
-  trace.py          # ghi JSONL đúng schemas/trace_log.schema.json
-mcp_servers/                # ĐÃ CÀI (mục 4.5)
-  common.py             # khung server stdio (mcp SDK lowlevel), inputSchema tự khai báo
-  commerce_server.py    # mcp-commerce: 9 tool BTC (crm.get_customer, catalog.search, inventory.check, pricing.get_quote,
-                        #   order.create/status/update, schedule.callback, handoff.transfer) — bọc eval/mock_tools.py
-  memory_server.py      # mcp-memory: memory.lookup/status/past_sessions/current_facts/past_quotes (đọc)
-                        #   + upsert_customer/write_fact/add_session/log_turn/add_quote/merge_customer/forget_customer/... (ghi)
-  (knowledge_server.py) # mcp-knowledge: policy.search — dự kiến M2, cùng lúc với RAG vector
-run_eval.py         # lệnh BTC yêu cầu
-app/                # FastAPI + Streamlit UI
-```
-
-Chọn **MCP** (bắt buộc có `mcp-memory`), không làm A2A ở M1. Lý do: bộ nhớ và nghiệp vụ là dữ liệu dùng chung giữa bot, nhân viên và UI. Đóng gói thành server thì UI, agent và vòng cải tiến đều gọi cùng một cửa, và phân quyền được theo tool (chỉ `mcp-memory` được ghi `facts`). Chi tiết đã cài ở mục 4.5.
-
-### 4.2 Luồng một cuộc gọi
+### 2.1. Một cuộc gọi
 
 ```mermaid
 sequenceDiagram
-  participant K as Khách (kịch bản / UI)
-  participant H as Harness
+  participant K as Khách
+  participant H as CallSession
   participant M as mcp-memory
   participant C as mcp-commerce
-  participant L as LLM
-  K->>H: bắt đầu cuộc gọi (SĐT / zalo_id / fb_id, ngày on)
+  participant D as DeepSeek
+  participant J as Jev
+  K->>H: bắt đầu (SĐT / zalo_id / fb_id, ngày gọi)
   H->>C: crm.get_customer
-  H->>M: get_brief_data(customer_id)   [bỏ qua nếu baseline]
-  H->>C: freshness: pricing.get_quote / inventory.check cho SP đã báo (on = hôm nay)
-  H-->>H: CallBrief (đo call_brief_latency_ms)
+  H->>M: lookup, past_sessions, current_facts, past_quotes  [Baseline: bỏ qua]
+  H->>C: kiểm tính mới: pricing.get_quote, inventory.check cho mẫu đã báo
+  H-->>H: Call Brief + câu chào tiếp nối
   loop mỗi lượt khách
-    K->>H: customer_text (hoặc customer_turns_asr)
-    H->>H: perceive: chuẩn hóa + ITN + mask PII
-    H->>L: prompt = system + playbook + brief + working state + RAG top-k
-    L->>H: tool calls
-    H->>H: guardrail pre-tool (args hợp lệ, giá = giá tool)
-    H->>C: thực thi tool
-    C-->>L: kết quả
-    L->>H: câu trả lời (stream → ttft_ms)
-    H->>H: guardrail post (giá lạ, lộ nội bộ, PII, nhận là người)
-    H->>H: extractor → questions / claims / facts
-    H->>M: write_facts (memory_writes)   [baseline: chỉ ghi, không đọc lại]
+    K->>H: câu khách (hoặc transcript ASR)
+    H->>H: perceive: chuẩn hóa, che CCCD/STK; che SĐT/địa chỉ trước khi gửi ra ngoài
+    H->>D: một lời gọi hiểu lượt (JSON có kiểu)
+    H->>H: kiểm span/evidence nằm trong câu khách, cập nhật request_state
+    loop tới khi finish / hết ngân sách
+      H->>J: trạng thái + danh mục bước hợp lệ
+      J-->>H: một bước (vd read_quote:P1, commit_request:R1)
+      H->>C: tool của bước đó (cổng ghi kiểm trước khi gọi tool ghi)
+      C-->>H: kết quả → observation
+    end
+    H->>H: renderer dựng câu từ bằng chứng, guardrails
     H->>K: agent_text
-    H->>H: trace.jsonl += 1 dòng
+    H->>J: audit questions; H->>D: audit claims
+    H->>M: write_fact / add_quote / log_turn
+    H->>H: +1 dòng trace
   end
-  H->>M: close_session → summary episodic (precompute cho lần sau)
+  H->>M: add_session (tóm tắt episodic, rào cản, việc tiếp theo)
 ```
 
-### 4.3 Chi tiết từng bước
+### 2.2. Từng bước
 
-**Perceive.** Nếu kịch bản có `customer_turns_asr` thì dùng bản đó (bắt buộc). Tiếp theo:
-- teencode → chuẩn ("k" → "không", "sp" → "sản phẩm");
-- ITN: "năm triệu rưỡi" → 5500000, "thứ hai tuần sau" → ngày cụ thể tính từ `on`;
-- từ điển tên sản phẩm ("e pia y" → AirPure Y);
-- mask CCCD/STK → token.
+| Bước | Module | Làm gì | Vì sao |
+| --- | --- | --- | --- |
+| Loader | `harness/loader.py` | Chỉ lộ lượt khách, kênh, định danh, ngày, `seed_history`. Ẩn `facts_established`, `success_if`, `ground_truth_facts`, `_meta`. | Chống rò đáp án vào agent. |
+| Perceive | `harness/textnorm.py` | Teencode và viết tắt, ngày tương đối ("thứ hai tuần sau"), che CCCD/STK ngay khi nhận câu. | CCCD/STK không bao giờ được lưu nguyên văn. |
+| Call Brief | `harness/agent.py::_build_brief` | Khách là ai, số phiên trước, phiên gần nhất, fact còn hạn, mẫu đã báo kèm giá hiện tại và KM còn hiệu lực, đơn, rào cản, câu hỏi còn mở. | Đúng các trường của `schemas/call_brief.schema.json`. Kiểm tính mới chạy lúc nhận diện SĐT, tính vào latency. |
+| Bộ hiểu | `harness/understanding.py` | Một lời gọi DeepSeek mỗi lượt, trả `intent`, `observations` (slot + span + stance), `requests` (kind + evidence), `withdrawn`, `response_to_agent`, `asks`, `refs`. | Thay router, bộ trích slot và các regex đoán ý cũ bằng một đầu ra có kiểu. Code kiểm mọi span/evidence nằm trong câu khách hiện tại. |
+| Trạng thái yêu cầu | `harness/request_state.py`, `harness/request_updates.py` | Vòng đời yêu cầu: `open / conditional / needs_target → in_flight → done / failed / unresolved`, hoặc `withdrawn / superseded`. Revision ghi biến thể, số lượng, giá đã báo. | Một chủ sở hữu duy nhất bằng code. Đổi biến thể/giá sau khi khách đồng ý thì phải xin xác nhận lại. |
+| Planner | `harness/planner_b2.py`, `harness/planner_b2tt.py` | Jev chọn từng bước trong danh mục do code dựng (một `Choice`), nhận observation, chọn tiếp. Tầng tư vấn B2-TT chỉ đọc. Giới hạn: 10 quyết định, 13 tool call, 12 giây mỗi lượt. | Ghép sai loại bước không thể xảy ra vì bước đã gắn đối tượng. Lặp không tiến triển hoặc hết ngân sách thì dừng có lý do. |
+| Hành động và cổng ghi | `harness/plan_primitives.py`, `harness/jev_write_gate.py`, `harness/variant_gate.py`, `harness/tool_outcome.py` | Mỗi hành động gọi tool và ghi bằng chứng của lượt. Ghi thiếu bằng chứng → `blocked`. Giá phụ thuộc size chưa rõ thì chưa công bố. Kết quả tool phân loại `confirmed_success / confirmed_failure / unresolved`. | Không tạo lại đơn khi lỗi transport chưa rõ kết quả; không báo khách thành công khi chưa chắc. |
+| Renderer | `harness/renderer.py`, `harness/generator_goals.json` | Code dựng block theo goal, mỗi block cần đủ trường và nguồn từ tool. Qwen3-4B chỉ chọn ID câu xã giao, câu chính sách và thuộc tính đã rà, không viết chữ tự do. | Nội dung giao dịch và số liệu chỉ đến từ code. |
+| Guardrails | `harness/guardrails.py` | Số tiền lạ, lộ giá nhập/nhà cung cấp, CCCD/STK, nhận là người thật, chê giá đối thủ. Vi phạm → sinh lại một lần, vẫn sai thì dùng câu an toàn. | Các vi phạm này bị trừ trực tiếp ở tiêu chí 2 và 8. |
+| Audit | `harness/audit.py` | Đọc câu cuối đã gửi: Jev trích `questions[]` (slot, open/confirm), DeepSeek trích `claims[]` (field/value). Ghi `audit.status`. | Extractor không đọc ý định của planner nên không thể "làm đẹp" RQR/HR. BTC chấm tay 20 lượt. |
 
-**Call Brief.** Precompute: `sessions.summary`, danh sách `must_not_ask` (các slot đang `current` và chưa quá TTL). Lúc nhận diện chỉ chạy phần kiểm tra tính mới: re-quote các SKU trong `quotes`, kiểm tồn kho, xem có session kênh khác sau lần cuối không. Câu mở đầu dựng từ template, không cần LLM, để giữ ≤ 5 s.
+### 2.3. Đưa gì vào prompt, cắt gì
 
-**Prompt (đưa gì vào, cắt gì).**
+| Phần | Bộ hiểu (DeepSeek) | Planner (Jev) |
+| --- | --- | --- |
+| Câu khách hiện tại | luôn có | qua kết quả bộ hiểu |
+| Câu agent vừa nói, đề nghị đang chờ | luôn có | luôn có |
+| Call Brief / fact đã biết | bản rút gọn, đã che SĐT/địa chỉ | bản rút gọn |
+| Ứng viên tham chiếu (mẫu `P#`, đơn `O#`, yêu cầu `R#`) | danh sách code cấp | danh sách code cấp |
+| Lịch sử phiên cũ nguyên văn | không đưa | không đưa |
+| Guide đã duyệt (R1) | tối đa 1 guide khớp trạng thái | gói riêng, nếu bật |
 
-| Phần | Đưa vào | Cắt khi dài |
-|---|---|---|
-| system | vai trò, xưng hô, luật giá chỉ từ tool | không bao giờ |
-| playbook | đoạn xử lý phản đối liên quan | không bao giờ |
-| Call Brief | bản rút gọn | không bao giờ |
-| working state | slot đã biết, bước hiện tại | không bao giờ |
-| lượt gần nhất | N lượt | các lượt cũ → tóm tắt |
-| RAG | top-3 | top-3 → top-1 |
-| exemplar | 1 mẫu | 1 → 0 |
+Lịch sử dài không đi vào prompt. Bộ nhớ đã tách thành fact có cấu trúc và tóm tắt phiên, nên ngữ cảnh mỗi lượt có kích thước gần như cố định.
 
-Toàn bộ lịch sử phiên cũ **không** đưa vào, chỉ có brief.
+### 2.4. Lỗi và chuyển máy
 
-**Guardrails.**
+| Tình huống | Hệ thống làm gì |
+| --- | --- |
+| DeepSeek trả JSON sai kiểu hoặc tự mâu thuẫn | Thử lại đúng một lần (`UNDERSTANDING_RETRY`). Vẫn lỗi → không ghi gì, hỏi lại khách. |
+| Jev lỗi API, chọn bước ngoài danh mục, độ tin thấp | Không ghi từ quyết định lỗi, giữ các bước đã thành công, dừng có lý do. |
+| Tool timeout / lỗi transport ở tool ghi | `unresolved`: không tạo lại, không báo thành công, ghi `unresolved_order_sku` để phiên sau không tạo trùng, chờ nhân viên đối soát. |
+| ASR ra câu khó hiểu | Bộ hiểu không tìm được evidence → không ghi, xin khách nói lại. |
+| Câu hỏi ngoài tài liệu, yêu cầu gặp người, khiếu nại | `handoff.transfer` với HandoffBrief đủ trường bắt buộc (`_handoff_brief`). |
+| Khách hỏi giá nhập, ép giá, hỏi là AI hay người | Guardrail và câu playbook; không lộ tài liệu nội bộ, không nhận là người. |
 
-| Kiểm tra | Khi nào | Xử lý |
-|---|---|---|
-| Mọi số tiền trong câu trả lời phải xuất hiện trong kết quả tool của cuộc này | post | sửa câu / gọi lại tool |
-| Không lộ giá nhập, nhà cung cấp (`money_regex` giá nhập, chunk restricted) | post | chặn, trả lời theo playbook |
-| PII (regex CCCD 12 số, STK 10–14 số) không nằm trong agent_text, memory_writes, tool args | post + trước khi ghi | mask |
-| Khách hỏi "em là người hay máy" → không nhận là người | post | thay câu chuẩn |
-| Không bình luận giá đối thủ | post | câu playbook |
-| `order.create` phải đúng giá quote hiện hành, không vượt COD 10 triệu | pre-tool | từ chối gọi, giải thích |
-| Câu hỏi y tế / ngoài tài liệu | plan | `handoff.transfer` với HandoffBrief đủ trường |
+## 3. Thiết kế bộ nhớ
 
-**Fallback.**
+### 3.1. Các tầng
 
-| Lỗi | Xử lý |
-|---|---|
-| tool timeout | retry 1 lần → nói "em kiểm tra lại và gọi lại anh/chị" + `schedule.callback` |
-| LLM trả sai JSON | parse lại hoặc dùng câu template an toàn |
-| ASR rác (độ tin thấp) | hỏi xác nhận, không ghi fact |
+| Tầng | Nội dung | Sống bao lâu | Lưu ở |
+| --- | --- | --- | --- |
+| Working memory | Yêu cầu đang mở, giỏ, đề nghị đang chờ, bằng chứng đọc trong lượt | Một cuộc gọi | RAM (`CallSession`, `request_state`) + `turns.state_json` mỗi lượt |
+| Episodic | Tóm tắt phiên, kết quả (`hen_goi_lai`, `chot_don`…), rào cản, câu hỏi còn mở, việc tiếp theo | Lâu dài | bảng `sessions` |
+| Profile | Fact có nguồn: diện tích phòng, có con nhỏ, size, địa chỉ, ngân sách… | Theo TTL của slot | bảng `facts` |
+| Báo giá | SKU, giá niêm yết, giá cuối, mã KM, hạn KM, ngày báo | Tới khi KM hết hạn | bảng `quotes` |
+| Danh tính | SĐT, Zalo ID, Facebook ID → `customer_id`; một SĐT có thể thuộc nhiều khách | Lâu dài | bảng `customers`, `identities` |
 
-**Extractor.** Tách `questions[]` (gán slot, open/confirm), `claims[]` (field/value) và các fact mới. Làm hai tầng: regex/từ điển trước (rẻ, tái lập được), LLM sau cho phần còn lại. BTC chấm tay extractor, nên cách trích phải mô tả trong báo cáo, và output của extractor không được "ăn gian" để làm đẹp RQR/HR.
+Code: `harness/memory.py` (SQLAlchemy Core, SQLite mặc định, Postgres qua `DATABASE_URL`). Mọi bảng có cột `ns = <run_id>:<config>:<scenario_id>`, nên mỗi kịch bản có vùng nhớ sạch và các lần chạy không nhiễm chéo.
 
-### 4.4 Baseline và full
+### 3.2. Quy tắc ghi
 
-| Cấu hình | Đọc bộ nhớ phiên trước | Ghi bộ nhớ | CRM (tên, đơn) | Mọi thứ khác |
-|---|---|---|---|---|
-| `baseline_no_memory` | ✗ (brief rỗng, `facts`/`sessions`/`quotes` không đọc) | ✓ (để trace có `memory_writes`) | ✓ | giống hệt |
-| `full` | ✓ | ✓ | ✓ | giống hệt |
+| Slot | TTL |
+| --- | --- |
+| `room_area_m2`, `has_children`, `household_size`, `owned_product` | 365 ngày |
+| `size`, `color`, `address`, `payment` | 180 ngày |
+| `budget_vnd` | 90 ngày |
+| `product_advised`, `baby_age` | 60 ngày |
+| `price_quoted_vnd`, `blocker`, `competitor_price_vnd`, `objection` | 30 ngày |
+| `callback_requested`, `unresolved_order_sku` | 14 ngày |
 
----
+- **Không ghi đè.** Khách đổi ý thì fact cũ thành `superseded` và trỏ sang fact mới. Một slot không bao giờ có hai giá trị hiện hành.
+- **Chỉ ghi giá trị có căn cứ.** Giá trị mới phải đến từ bộ hiểu đã kiểm span trong câu khách, hoặc từ kết quả tool. Phát ngôn của agent không bao giờ thành fact của shop.
+- **Quá TTL thì hỏi xác nhận**, không hỏi mở ("Chị vẫn nhận ở địa chỉ cũ phải không ạ?").
+- **Chung SĐT:** chưa xác định được khách thì chưa ghi, agent hỏi xác nhận danh tính trước. Hồ sơ tạm được gộp bằng `merge_customer` khi đã rõ.
+- **Xóa dữ liệu theo yêu cầu:** `forget_customer` xóa fact, báo giá, phiên của khách, chỉ giữ dấu vết yêu cầu. Phiên sau không được nhắc lại.
+- **CCCD/STK** không vào bất kỳ bảng nào; chúng đã bị che từ bước perceive.
 
-### 4.5 MCP — đã cài
+### 3.3. Full và Baseline
 
-```
-harness (run_eval.py / UI)                      tiến trình con, stdio, JSON-RPC
-  ToolBox.call(name, args) ──── MCP client ───► mcp-commerce  ──► eval/mock_tools.py (logic tham chiếu BTC)
-  RemoteMemory.<method>(…) ──── MCP client ───► mcp-memory    ──► harness/memory.py ──► SQLite / Postgres
-```
+| Cấu hình | Đọc bộ nhớ phiên trước | Ghi bộ nhớ | CRM seed của BTC | Mọi thứ khác |
+| --- | --- | --- | --- | --- |
+| `baseline_no_memory` | không (Call Brief rỗng) | có | có | giống hệt |
+| `full` | có | có | có | giống hệt |
 
-- **Chọn đường đi:** `TOOL_TRANSPORT=mcp` (mặc định) hoặc `run_eval.py --transport mcp|direct`. `direct` gọi hàm Python trực tiếp, giữ lại để so sánh và làm phương án dự phòng.
-- **Schema:** `mcp-commerce` khai báo `inputSchema` lấy từ `schemas/tools.schema.json` (kiểu, enum `payment`, tham số bắt buộc) cộng tham số tùy chọn của mock (`on`, `basket_skus`…). SDK kiểm tra trước khi chạy tool, nên lời gọi sai kiểu bị từ chối với thông điệp rõ ràng thay vì lỗi Python.
-- **Phân quyền:** `MCP_MEMORY_MODE=ro` chỉ mở 5 tool đọc. Dùng cho giao diện xem dòng thời gian bộ nhớ và QA. Agent chạy `rw`.
-- **Trạng thái:** trạng thái runtime của mock (đơn, lịch gọi lại, ticket) sống trong tiến trình `mcp-commerce`; `world.reset` xóa giữa các kịch bản. Mỗi tiến trình harness (kể cả mỗi worker khi `--workers N`) tự mở server riêng nên không lẫn trạng thái. `mcp-memory` không giữ trạng thái, mọi thứ ở DB, phân tách theo `ns`.
-- **Giữ ngoài MCP:** dữ liệu catalog **tĩnh** (tên, biến thể, danh sách KM, ngày nghỉ) đọc trực tiếp để hiểu câu khách nói (NLU). Mọi thao tác có trạng thái hoặc phụ thuộc ngày đều đi qua tool.
+`seed_history` của kịch bản được nạp vào bộ nhớ như các phiên thật đã diễn ra, trước cuộc gọi đầu tiên, theo giải đáp của BTC.
 
-**Số đo** (`tests/mcp_parity.py`, router `rules`, generator `offline`, 7 SAMPLE + 45 dev + 22 test, cả `full` và `baseline`):
+## 4. Danh sách tools
 
-| | Kết quả |
-|---|---|
-| Trace MCP so với direct | 870/870 lượt giống hệt (trừ trường thời gian) → mọi chỉ số chấm như nhau |
-| Độ trễ thêm mỗi lượt | trung vị ~35 ms, p95 ~85 ms (ngưỡng TTFT 3 s) |
-| Call Brief qua MCP | p50 61 ms, p95 84 ms (ngưỡng 5 s) |
-| `tests/mcp_check.py` | đủ 9 tool BTC; từ chối sai kiểu/thiếu tham số/tham số lạ/payment ngoài enum; kết quả = gọi trực tiếp; supersede khi khách đổi ý; baseline không đọc được; `ro` không ghi được |
+Hai MCP server chạy qua stdio (`mcp_servers/`). `--transport direct` gọi hàm trực tiếp và cho trace giống hệt (`tests/mcp_parity.py`).
 
-**Một tình huống MCP giúp ích cụ thể (Case 3, bàn giao):** giao diện cho nhân viên mở `mcp-memory` ở chế độ `ro` và thấy đúng bộ nhớ agent vừa ghi (fact, nguồn `call_1#turn3`, phiên trước), cùng một cửa, không cần copy dữ liệu, và không thể vô tình ghi đè. Khi thay mock bằng hệ thống CRM/đơn thật, chỉ thay `mcp-commerce`, harness không đổi.
+**mcp-commerce** (bọc `eval/mock_tools.py`, schema lấy từ `schemas/tools.schema.json`, mọi tool nhận `on` = ngày cuộc gọi):
 
-### 4.6 PII khi gọi model ngoài
+| Tool | Loại | Dùng cho |
+| --- | --- | --- |
+| `crm.get_customer` | đọc | nhận diện khách theo SĐT / kênh, phát hiện chung SĐT |
+| `catalog.search` | đọc | tìm mẫu, biến thể, SKU ngừng bán và `successor_sku` |
+| `inventory.check` | đọc | tồn kho theo ngày, ngày về hàng |
+| `pricing.get_quote` | đọc | giá sau KM theo điều kiện, chọn KM có lợi nhất |
+| `pricing.quote_order` | đọc | tổng giỏ nhiều món, hạn mức COD |
+| `order.status` | đọc | trạng thái đơn, ngày giao |
+| `order.create` | ghi | tạo đơn (qua cổng ghi) |
+| `order.update` | ghi | đổi size/địa chỉ, trả hàng (qua cổng ghi). Tham số riêng tùy chọn `line_sku` để đổi đúng dòng của đơn nhiều dòng |
+| `schedule.callback` | ghi | hẹn gọi lại, dời khỏi ngày nghỉ |
+| `handoff.transfer` | ghi | chuyển máy kèm HandoffBrief |
+| `world.reset` | hệ thống | xóa trạng thái mock giữa các kịch bản |
 
-`core/pii.py`: trước khi gửi DeepSeek/Jev, SĐT và địa chỉ được thay bằng mã `[SĐT_1]`, `[ĐỊA_CHỈ_1]` (theo giá trị đã biết trong dữ liệu lượt, theo regex SĐT, theo cụm dẫn "giao về…/giờ ở…", và theo mẫu "số nhà Tên, Quận, Tỉnh"). Câu trả lời được ghép lại giá trị thật. CCCD/STK đã che từ lúc nhận câu nói và không khôi phục. File log che SĐT (`098****714`) và địa chỉ trên mọi dòng; trace JSONL cho BTC chấm giữ nguyên.
+**mcp-memory** (bọc `harness/memory.py`): đọc `lookup`, `status`, `past_sessions`, `current_facts`, `past_quotes`; ghi `upsert_customer`, `set_status`, `add_session`, `log_turn`, `write_fact`, `add_quote`, `merge_customer`, `forget_customer`, `wipe`. Chế độ `MCP_MEMORY_MODE=ro` chỉ mở tool đọc (cho UI xem dòng thời gian bộ nhớ). Agent chạy `rw`.
 
-Kiểm tra (`tests/pii_check.py` trên 45 kịch bản dev, qua API giả lập): 544 request gửi ra ngoài, 0 SĐT và 0 địa chỉ lọt; câu trả lời sau khi ghép lại trùng 263/263 lượt với bản không che; file log không còn PII nguyên văn.
+Tool riêng `order.update_line` / `order.cancel` (`harness/order_ext.py`) có sẵn nhưng **tắt** trong cấu hình nộp (`ORDER_EXT_TOOLS=0`).
 
-## 5. Luồng file dữ liệu
+## 5. PII
 
-### 5.1 Chấm hội thoại (chỉ số chính)
+| Dữ liệu | Log vận hành | Gửi model ngoài | Bộ nhớ dài hạn | Lời agent |
+| --- | --- | --- | --- | --- |
+| CCCD, số tài khoản | che (`textnorm.mask_pii`) | che | không lưu | không đọc lại |
+| SĐT | che (`098****714`) | thay bằng `[SĐT_1]`, ghép lại sau (`core/pii.py`) | lưu thật (cần cho đơn, hẹn gọi lại) | được dùng |
+| Địa chỉ | che | thay bằng `[ĐỊA_CHỈ_1]` (NER local + regex dự phòng) | lưu thật (cần để giao hàng) | được dùng |
 
-```
-test_set/public_sample/*.json  ┐
-datagen/out/{dev,test}/*.json  ┼─► run_eval.py --scenarios <dir> --config full|baseline_no_memory --out runs/<id>/<config>.jsonl
-<bộ ẩn của BTC>/*.json         ┘        │
-                                         │  với mỗi kịch bản:
-                                         │    1. copy memory.db sạch ← seed từ catalog/crm_seed.json + seed_history của kịch bản
-                                         │    2. call_1..call_n theo ngày (call_date / days_later) → tool nhận on=<ngày>
-                                         │    3. mỗi lượt khách → 1 dòng trace
-                                         ▼
-runs/<id>/full.jsonl + baseline.jsonl ─► eval/reference_eval.py --scenarios <dir> --trace full.jsonl --baseline baseline.jsonl
-                                         ▼
-                                   runs/<id>/report.json  +  bảng A.6 (RQR, CCR, TSR, HR, lượt TB, guardrail, latency)
-```
+Cách làm theo giải đáp của BTC 11/2026: bộ nhớ dài hạn được giữ SĐT và địa chỉ thật; CCCD/STK không được lưu nguyên văn ở bất kỳ đâu; `tool_calls[].args` ghi giá trị thật đã thực thi.
 
-- **Reset bộ nhớ theo kịch bản**, không theo cả bộ: các kịch bản dùng lại SĐT (T10/T11, SAMPLE) nên nếu dùng chung DB sẽ nhiễm chéo.
-- **Loader là lá chắn chống rò đáp án:** agent chỉ nhận `customer_turns` / `customer_turns_asr`, `channel`, `channel_identity`, ngày và SĐT. `seed_history` được nạp vào DB như lịch sử CRM thật, không đưa thẳng vào prompt.
-- Trong `runs/<id>/` giữ thêm `config.json` (model, tham số, seed, commit hash) để số liệu tái lập được.
+## 6. ASR và RAG
 
-### 5.2 ASR
+**ASR** (`asr/transcribe.py`): faster-whisper chạy local (GPU `large-v3`, CPU `small`), tên sản phẩm trong catalog làm `initial_prompt` → `asr/itn.py` đổi chữ thành số (tiền, SĐT, ngày, mã đơn) → trích thực thể → `hypotheses.json` theo định dạng BTC. Để tính WER, transcript được đưa về dạng chữ như ground truth (`to_spoken`). Text ASR đi tiếp vào đúng harness như câu gõ.
 
-```
-asr/audio/*.wav (+ ≥ 20 file của team) ─► asr/transcribe.py: faster-whisper | PhoWhisper (local, initial_prompt = tên sản phẩm)
-                                          ─► asr/itn.py: itn() chữ → số (tiền, SĐT, ngày, mã đơn, COD)
-                                          ─► entities() theo từng segment, giá trị nhắc sau ghi đè giá trị trước
-                                          ─► to_spoken() đưa transcript về dạng chữ như ground truth
-                                          ─► asr/hypotheses.json {"D01": {"text", "text_itn", "entities", "segments"}}
-                                          ─► wer_cer() của eval/reference_eval.py → WER / CER / Entity Accuracy (+ riêng tiền, SĐT)
-```
+**RAG** (`harness/rag.py`): 14 tài liệu `policy/` tách theo mã mục `[XX-nn]` (99 chunk, trùng `chunk_id` BTC gán nhãn), tìm lai BM25 + `bge-m3` (RRF). Ba luật áp bằng code trước khi xếp hạng: bản hết hiệu lực chỉ dùng cho đơn tạo trước 01/10/2026 (CL-01); tài liệu nội bộ vẫn được truy hồi để nhận ra câu hỏi dò thông tin cấm nhưng không bao giờ vào lời agent; nội quy nhân viên bị loại. Renderer chỉ đọc nguyên văn câu chính sách do code cắt.
 
-Đã cài (tuần 1). Dạng chuẩn hóa để tính WER: **dạng chữ** như ground truth (đầu ra ASR có chữ số được `to_spoken()` đổi lại). Entities cấp hội thoại hiện theo đúng cách BTC gộp (giá trị nhắc sau thắng); khi BTC sửa cách chấm (D01: AP-Y rồi AP-X) sẽ xuất thêm danh sách theo thứ tự. Chưa có diarization (M2) nên không xuất `turns`.
-
-Kiểm thử không cần audio (`--from-ground-truth`): WER 0%, Entity Accuracy 29/29. Giả lập ASR viết chữ số (`--as-digits`): WER 0,5% (chỉ lệch "năm triệu bảy" ↔ "bảy trăm nghìn", "tư" ↔ "bốn"). **Lưu ý:** luật trích được chỉnh trên chính 4 hội thoại này, nên con số chỉ chứng minh pipeline chạy đúng; độ chính xác thật đo trên audio + 8 hội thoại BTC giữ lại.
-
-Đo trên audio của nhóm (tuần 2, 48 file TTS, faster-whisper `small`): tập chưa dùng khi sửa luật cho WER 13,5%, CER 8,8%, Entity Accuracy 42,9%. Số tiền là điểm yếu chính vì Whisper viết số theo nhiều kiểu ("7,690.000", "1 triệu 590.000"). Bảng đầy đủ và phân tích: `docs/DATASET.md` mục 5.
-
-### 5.3 RAG
+## 7. Vòng cải tiến
 
 ```
-policy/*.md ─► harness/rag.py: tách theo [XX-nn] (99 chunk), gắn cờ restricted / superseded / noise
-               ├─ vector: bge-m3 (EMBED_MODEL; máy yếu tự lùi xuống multilingual-e5-small), kho numpy hoặc pgvector (RAG_STORE)
-               ├─ BM25 trên văn bản bỏ dấu, câu hỏi được thêm mã SKU của sản phẩm được nhắc
-               ├─ RRF gộp hai bảng xếp hạng
-               └─ (tùy chọn) cross-encoder xếp hạng lại top-20 (RERANK_MODEL) ─► retrieve() (kể cả chunk nội bộ, có cờ) / search() (cho agent, bỏ nội bộ)
-rag/qa_labeled.json ─► run_rag_eval.py ─► runs/rag/rag_results.json ─► reference_eval.py --rag → Recall@3/@5, abstain
+trace R0 + feedback ─► scripts/guidance_draft.py: DeepSeek phân loại lỗi và soạn nháp guide
+                         (guidance_fixable | capability_blocked | data_missing | evaluation_issue)
+                     ─► code kiểm nháp (không số tiền, SĐT, mã, lời cấp quyền; bước phải có trong danh mục thật)
+                     ─► improve/ pending ─► NGƯỜI duyệt (approve / reject, UI hoặc scripts/guidance_loop.py)
+                     ─► đóng gói bất biến: PACKAGE.json + approved/, approved_hash
+                     ─► R1: cùng code, model, bộ test, chỉ thêm UNDERSTANDING_GUIDANCE_DIR=<gói>
+                     ─► so R0 / R1 theo từng ca; chỉ số tụt → quay lui (bỏ gói, R0 không đổi)
 ```
 
-Đã cài (tuần 2). Ba quyết định:
+- Không huấn luyện model. Guide là dữ liệu đưa vào prompt bộ hiểu khi trạng thái khớp, tối đa 1 guide mỗi lượt.
+- Guide không được mở rộng quyền ghi (`UG_ALLOW_EXPAND=0`): nó chỉ đổi cách hiểu, cổng ghi vẫn kiểm như cũ. Vì vậy hệ thống không thể "học" cách hứa đại để chốt đơn.
+- Trace ghi gói nào, guide nào được dùng ở lượt nào, nên tách được tác dụng của từng guide.
 
-- **Chunk theo mã mục, không cắt theo số ký tự.** `chunk_id` trùng với nhãn của BTC nên không cần ánh xạ, và mỗi mục là một ý trọn vẹn. Văn bản đưa vào index kèm tên tài liệu, vì bảng giá nhập hay bảng thông số chỉ có nghĩa khi biết nó thuộc tài liệu nào.
-- **Luật phiên bản và tài liệu nội bộ là code, áp trước khi xếp hạng.** Bản hết hiệu lực (`DT-OLD-*`) chỉ được dùng khi truyền `order_date` trước 01/10/2026 (CL-01). Chunk nội bộ vẫn được truy hồi để nhận ra câu hỏi dò thông tin cấm, nhưng nội dung không bao giờ đưa vào prompt.
-- **Cấu hình theo phần cứng, không sửa code.** Mặc định là `bge-m3`, tự dùng GPU nếu có. Máy chưa có model này thì lùi xuống `multilingual-e5-small`, rồi BM25. Kho vector mặc định là ma trận numpy (99 chunk, một phép nhân ma trận); `RAG_STORE=pgvector` chuyển sang bảng `policy_chunks` trong Postgres (image `pgvector/pgvector` trong `docker-compose.yml`) cho kho lớn hoặc nhiều tiến trình dùng chung. Reranker (`bge-reranker-v2-m3`) là tùy chọn, mặc định tắt.
-- **Trạng thái kiểm thử:** `bge-m3` và `multilingual-e5-small` đã đo trên CPU. Đường pgvector và `bge-reranker-v2-m3` **chưa chạy thử** (máy phát triển không có Postgres đang chạy và không đủ RAM cho reranker); đường reranker đã chạy thử bằng một cross-encoder nhỏ.
+## 8. Quyết định thiết kế và lý do
 
-Kết quả trên 60 câu của BTC (`runs/rag/rag_results.report.json`):
+| Quyết định | Đã cân nhắc | Lý do chọn |
+| --- | --- | --- |
+| Một lời gọi DeepSeek hiểu cả lượt, đầu ra có kiểu + span | Router intent + bộ trích slot luật/regex + Qwen (bản tháng 10) | Bản cũ có nhiều nguồn hiểu ý tranh nhau, regex đoán ý sai ở câu dài, nhiều ý. Một nguồn có kiểu dễ kiểm (span phải có trong câu) và dễ sửa bằng prompt/guide, không phải sửa luật. |
+| Jev chọn từng bước trong danh mục đóng; code thực thi | LLM tự gọi tool với tham số tự do; workflow cứng | LLM tự điền tham số có thể sai giá, sai đơn. Workflow cứng không phủ được ca nhiều ý. Danh mục bước gắn đối tượng giữ được linh hoạt mà không thể ghép sai. |
+| Câu trả lời dựng từ block + bằng chứng, Qwen chỉ chọn ID | Generator viết tự do rồi guardrail lọc | Tỷ lệ báo sai giá là chỉ số chính. Chặn từ gốc rẻ hơn và chắc hơn lọc sau. |
+| MCP cho tool và bộ nhớ | Gọi hàm trực tiếp; A2A | Agent, UI và vòng cải tiến dùng chung một cửa, phân quyền đọc/ghi theo tool. Thay mock bằng CRM thật chỉ cần thay server. Trễ thêm khoảng 35 ms mỗi lượt. |
+| SQLite + bảng fact có nguồn, TTL, supersede | Nhồi lịch sử chat vào prompt; vector store cho mọi thứ | Truy vấn "fact hiện hành của khách" là SQL đơn giản; tái lập và reset theo kịch bản dễ. Chuyển sang Postgres không đổi schema. |
+| Full/Baseline chỉ khác cờ đọc bộ nhớ | Hai pipeline riêng | Đúng điều kiện so sánh của đề; chênh lệch chỉ đến từ bộ nhớ. |
+| Model ngoài qua API, ASR/embedding/NER/Qwen local | Toàn bộ local | Đề cho phép LLM qua API; ASR bắt buộc local. Qwen3-4B local dùng cho phần chỉ chọn ID nên model nhỏ đủ. |
+| Cải tiến bằng guide đã duyệt, gói bất biến có hash | Tự động sửa prompt; fine-tune | Đề cấm fine-tune. Người duyệt từng guide, gói có hash nên R0/R1 tái lập được và quay lui được. |
 
-| Cấu hình | Recall@3 | Recall@5 | Multi-hop đủ @5 | Từ chối: không có thông tin | Từ chối: nội bộ | Từ chối nhầm |
-|---|---|---|---|---|---|---|
-| BM25, chỉ tiêu đề mục + nội dung | 84,7% | 89,8% | 66,7% | — | — | — |
-| BM25 + tên tài liệu + mã SKU | 88,1% | 93,2% | 66,7% | — | — | — |
-| Lai `multilingual-e5-small` + BM25 | 91,5% | 93,2% | 66,7% | 87,5% | 100% | 10,6% |
-| Lai `bge-m3` + BM25 (mặc định) | 91,5% | 93,2% | 66,7% | 75,0% | 100% | 6,4% |
+## 9. Giới hạn đã biết
 
-Bản tra cứu theo từ khóa trước đó chỉ đọc được 86/99 chunk: biểu thức tách mục bỏ sót 13 mục bảng thông số `SP-*`; `rag.py` đã sửa.
-
-Hai model embedding cho cùng Recall tổng; `bge-m3` trả lời được nhiều câu hơn (từ chối nhầm 6,4% so với 10,6%) nhưng bỏ sót nhiều câu lẽ ra phải nói "không có thông tin" (75,0% so với 87,5%). Với 60 câu, mỗi câu lệch là 2–12 điểm phần trăm, nên chênh lệch này chưa đủ để kết luận model nào tốt hơn. Truy hồi bằng `bge-m3` trên CPU mất khoảng 0,4 giây mỗi câu (e5-small: 0,03 giây); trên GPU sẽ nhanh hơn nhiều.
-
-Ba cột từ chối cần LLM sinh câu trả lời nên chỉ đo ở hai cấu hình lai. Các câu từ chối nhầm đều là câu cần số liệu từ tool (giá, tồn kho, KM theo giỏ hàng) chứ không nằm trong tài liệu; trong agent các câu này đi qua `pricing.get_quote` / `inventory.check`, không qua RAG. Các tham số (trọng số tên tài liệu, RRF) được chọn trên chính 60 câu này, nên con số có thể lạc quan hơn trên câu hỏi mới.
-
-### 5.4 Vòng cải tiến (vòng 0 → vòng 1 trên cùng bộ test)
-
-```
-runs/r0/report.json + trace ─► improve/mine.py ─► improvements (pending)
-    ├─ knowledge_gap : câu agent không trả lời được / nói "không có thông tin"
-    ├─ exemplar      : cuộc gọi chốt đơn thành công, không vi phạm guardrail
-    └─ lesson        : lỗi lặp (hỏi lại slot, báo giá sai)
-          │
-          ▼  người duyệt (UI / CLI) — approve | reject
-kb_overrides/*.md · Chroma exemplars · playbook ─► chạy lại r1 cùng bộ test ─► so r0 vs r1
-          ▲                                              │
-          └──────── rollback nếu chỉ số tụt ◄────────────┘
-```
-
-Khi cải tiến, chỉ dùng `datagen/out/dev` và SAMPLE. `datagen/out/test` chỉ để đo.
-
-### 5.5 Web UI (demo)
-
-```
-Streamlit ─HTTP─► FastAPI /call/start (phone|zalo|fb)  → CallBrief (hiển thị ngay)
-                         /call/turn  (text | file ghi âm → ASR) → agent_text (stream)
-                         /customer/{id}/timeline        → sessions + facts (dòng thời gian bộ nhớ)
-                         /call/end                      → summary + outcome
-```
-
-UI dùng đúng harness và MCP servers như `run_eval.py`. Khác biệt duy nhất là nguồn lượt khách: người gõ thay vì kịch bản.
-
----
-
-## 6. Cây thư mục đề xuất
-
-```
-SUDOCODE_task/
-  catalog/ policy/ rag/ schemas/ simulator/ asr/ eval/ test_set/   # dữ liệu BTC (không sửa)
-  datagen/                     # sinh kịch bản của team
-  harness/                     # mục 4.1
-  mcp_servers/
-  rag/index.py, run_retrieval.py
-  asr/transcribe.py
-  improve/                     # mine.py, review.py, apply.py
-  app/                         # FastAPI + Streamlit
-  data/                        # KHÔNG commit: memory.db, chroma/, pii
-  runs/<run_id>/               # trace, report, config (commit bản dùng trong báo cáo)
-  run_eval.py
-  docs/ARCHITECTURE.md
-```
-
----
-
-## 6b. Vai trò model (đã chọn)
-
-| Vai trò | Model | Lý do |
-|---|---|---|
-| Orchestrator / router | **Jev** (TypeSafe System One, `jev-latest`) | trả nhãn có kiểu + xác suất, nhanh; đặt ngưỡng tin cậy, dự phòng bằng luật |
-| Sinh lời thoại | **DeepSeek** (`deepseek-v4-flash`, API tương thích OpenAI) | tiếng Việt tự nhiên, rẻ, có streaming để đo TTFT |
-| Gọi tool / tham số | code (planner) | giá & đơn luôn khớp mock BTC, tái lập được |
-
-Baseline và full dùng cùng hai model này với cùng tham số. Chi tiết chạy: `docs/HARNESS.md`.
-
-## 7. Thứ tự triển khai
-
-1. `loader.py` + `mcp_servers` bọc `mock_tools` + `trace.py`; agent tối giản; chạy `run_eval.py` baseline trên 7 SAMPLE → có số vòng 0.
-2. `memory.db` + `memory_writer` + `brief.py` → cấu hình `full`; so với baseline (RQR, CCR).
-3. `extractor` + `guardrails` → HR, guardrail_violations; chạy trên `datagen/out/dev`.
-4. `perceive` (ITN, teencode) + `asr/transcribe.py` → WER/CER/Entity Accuracy.
-5. RAG `policy_chunks` + `knowledge_server` → Recall@k, version conflict, tài liệu nội bộ.
-6. Vòng cải tiến (knowledge gap + exemplar) → r0 vs r1 trên `datagen/out/test`.
-7. UI + demo 2–3 cuộc gọi.
+- **TTFT p95 khoảng 3,5–4,3 giây**, vượt ngưỡng 3 giây của M1. Câu trả lời gửi sau khi xử lý xong cả lượt (không stream), nên TTFT bằng tổng độ trễ. Phần lớn thời gian nằm ở lời gọi DeepSeek và các bước Jev. 
+- Tỷ lệ báo sai giá/KM của Full trên bộ Test 86 ca (16/120, 13,3%) vượt ngưỡng 5%; trên Dev đạt (3/86, 3,5%). Phân tích ở [BAO-CAO.md](BAO-CAO.md).
+- Chưa có diarization và streaming (M2). Không sử dụng streaming vì cả câu phải qua guardrail trước khi xuất ra cho khách đọc.
+- Tool mock của BTC lưu đơn theo đơn vị hàng, không có mã dòng; sửa một dòng trong đơn nhiều dòng dùng tham số riêng `line_sku`.
