@@ -73,3 +73,17 @@ out_v3/
 /tests/
 # Bản sao lưu cục bộ
 *.bak
+
+# docs/: chỉ push tài liệu nộp BTC, phần còn lại giữ ở máy
+/docs/*
+!/docs/BAO-CAO.md
+!/docs/ARCHITECTURE.md
+!/docs/DATASET.md
+!/docs/HUONG-DAN-KAGGLE-BTC.md
+
+# File làm việc cục bộ, không thuộc bản nộp
+/README-BTC-DRAFT.md
+/agentic_rag.jpg
+/scripts/agent_bridge.ps1
+# Đề xuất FAQ/exemplar/playbook của vòng cải tiến cũ (IMPROVE_DIR tắt trong cấu hình nộp)
+/improve/approved/*.json
