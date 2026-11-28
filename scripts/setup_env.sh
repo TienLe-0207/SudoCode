@@ -20,12 +20,17 @@ PIP_ARGS=(-q); [ -n "${PIP_INDEX:-}" ] && PIP_ARGS+=(-i "$PIP_INDEX")
 
 if [ "$SETUP_HARNESS" = 1 ]; then
   echo "[setup] harness: $(python --version 2>&1) ($(command -v python))"
-  python -m pip install "${PIP_ARGS[@]}" -r requirements.txt sentence-transformers numpy faster-whisper
+  python -m pip install "${PIP_ARGS[@]}" -r requirements.txt sentence-transformers numpy faster-whisper gdown
   python -c "import torch; print('[setup] torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.device_count(), 'GPU')" || true
   # model embedding (mặc định bge-m3): harness chỉ nạp model ĐÃ có trên máy (rag.py, local_files_only) — máy mới chưa tải thì
   # RAG âm thầm lùi về BM25 và số liệu không so được với lần đo bằng bge-m3 → tải một lần ở đây
   if [ "${RAG_MODE:-auto}" != "bm25" ]; then
     python run_rag_eval.py --download || echo "[setup] CẢNH BÁO: không tải được model embedding → RAG sẽ dùng BM25"
+  fi
+  # NER che địa chỉ: nạp lỗi thì core/pii.py lặng lẽ dùng regex → tải trước và in trạng thái để thấy ngay
+  if [ "${PII_NER:-0}" = 1 ]; then
+    python -c "from core.pii import ner_preload, ner_status; ner_preload(); print('[setup] NER', ner_status())" \
+      || echo "[setup] CẢNH BÁO: không nạp được NER → che địa chỉ chỉ bằng regex"
   fi
   # router `laya`: tải checkpoint một lần (multilingual ~650 MB) để lượt đầu không phải chờ tải
   if [ "${SETUP_LAYA:-1}" = 1 ]; then

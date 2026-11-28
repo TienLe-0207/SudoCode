@@ -4,6 +4,8 @@ openai>=1.40            # client tương thích OpenAI cho DeepSeek
 typesafe-sdk>=0.7       # Jev (TypeSafe System One) — router/orchestrator
 laya>=0.4.13            # Laya (System One mã nguồn mở, chạy local) — router `laya`
 mcp>=1.20,<2            # MCP server/client (mcp-commerce, mcp-memory); đã kiểm với 1.28
+transformers            # NER che địa chỉ (PII_NER=1, core/pii.py); Kaggle đã có sẵn
+torch                   # cho transformers; máy không GPU: pip install torch --index-url https://download.pytorch.org/whl/cpu
 # Postgres trên server (tùy chọn, khi DATABASE_URL=postgresql+psycopg://...)
 psycopg[binary]>=3.1
 
