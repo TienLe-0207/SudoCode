@@ -16,6 +16,7 @@ import time
 
 from core import log as cclog
 from core.config import settings
+from core.llm.deepseek import system_one_jev, usage_stage
 from core.pii import Redactor
 from harness.lexicon import rx as lexrx
 from harness.textnorm import fold
@@ -99,6 +100,7 @@ class Router:
                   out.get("probabilities"), out.get("usage"))
         return out
 
+    @usage_stage("route")
     def _jev(self, text, context):
         if settings.jev_simulated:
             out = self._llm(text, context, provider="qwen")
@@ -117,7 +119,7 @@ class Router:
             questions[name] = Noul(instructions=yes, criteria={"true": yes, "false": no})
         state = Redactor().redact({"customer_said": text, "recent_dialogue": context.get("recent", [])[-4:],
                                    "known_context": context.get("summary", "")})
-        r = self._client.system_one(state=state, questions=questions, model=settings.jev_model)
+        r = system_one_jev(self._client, state=state, questions=questions, model=settings.jev_model)
         ch = r.choices["intent"]
         return {"intent": ch.choice, "confidence": float(ch.confidence), "probabilities": dict(ch.probabilities),
                 "flags": {k: float(v.noul) for k, v in r.nouls.items()},
@@ -136,6 +138,7 @@ class Router:
                 "usage": {"input_tokens": usage.get("input_tokens"), "truncated": usage.get("truncated"),
                           "laya_confidence": float(ch["confidence"])}}
 
+    @usage_stage("route")
     def _llm(self, text, context, provider="deepseek"):
         from core.llm.deepseek import LLM
         llm = LLM(provider)

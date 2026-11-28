@@ -163,6 +163,14 @@ class Settings:
     jev_write_gate: bool = field(default_factory=lambda: _env("JEV_WRITE_GATE", "0") == "1")
     # v6p7 (23/11): bộ hiểu trích lại MỘT lần khi output tự mâu thuẫn (mơ hồ dù mọi dòng có tên hợp lệ; số lượng không nguyên văn)
     understanding_retry: bool = field(default_factory=lambda: _env("UNDERSTANDING_RETRY", "0") == "1")
+    # DL05 (25/11): bộ hiểu không in trường tùy chọn rỗng / mặc định đã xác nhận tương đương khi vắng (COMPACT_PROMPT). Mặc định tắt.
+    understanding_compact: bool = field(default_factory=lambda: _env("UNDERSTANDING_COMPACT", "0") == "1")
+    # DL05 bước 2 (chỉ chẩn đoán): mỗi lượt gọi thêm bộ hiểu bản đầy đủ + bản rút gọn chạy nền trên CÙNG đầu vào, ghi
+    # row["understanding_shadow"]; không ảnh hưởng câu trả lời. Mặc định tắt (tốn thêm 2 lời gọi / lượt).
+    understanding_shadow: bool = field(default_factory=lambda: _env("UNDERSTANDING_SHADOW", "0") == "1")
+    # DL06 (25/11): lượt 1 khách quay lại, danh tính rõ (một hồ sơ) → gửi trước câu chào + nhắc lần tư vấn (không giá, không câu hỏi)
+    # từ Call Brief, phần trả lời gửi sau. TTFT = lần gửi đầu. Mặc định tắt.
+    early_greeting: bool = field(default_factory=lambda: _env("EARLY_GREETING", "0") == "1")
     # v6p11 (24/11): phạm vi địa chỉ (đơn hiện có / mặc định cho đơn sau) + lời khách kể trạng thái đơn, DeepSeek trích kèm căn cứ,
     # JEV phân loại kiểm chéo trong cùng lần gọi cổng ghi; tắt = hành vi v6p10 ở mọi tầng
     address_scope_gate: bool = field(default_factory=lambda: _env("ADDRESS_SCOPE_GATE", "0") == "1")
@@ -186,6 +194,12 @@ class Settings:
     guidance_context_k: int = field(default_factory=lambda: int(_env("GUIDANCE_CONTEXT_K", "3")))
     guidance_min_score: float = field(default_factory=lambda: float(_env("GUIDANCE_MIN_SCORE", "1.0")))   # tạm, hiệu chỉnh trên dev trước freeze
     guidance_max_tokens: int = field(default_factory=lambda: int(_env("GUIDANCE_MAX_TOKENS", "800")))
+    # 27/11 candidate: gói ĐÃ ĐÓNG kind=understanding_guidance cho prompt DeepSeek, tách khỏi gói planner để đo / quay lui riêng từng tầng
+    understanding_guidance_dir: str = field(default_factory=lambda: _env("UNDERSTANDING_GUIDANCE_DIR", ""))
+    ug_max: int = field(default_factory=lambda: int(_env("UG_MAX", "1")))
+    ug_allow_expand: bool = field(default_factory=lambda: _env("UG_ALLOW_EXPAND", "0") == "1")
+    # ghi đầu vào bộ hiểu ĐÃ CHE PII vào trace để replay guide; chỉ bật cho lượt chạy dev thu feedback, không bật khi chấm BTC
+    ug_trace_input: bool = field(default_factory=lambda: _env("UG_TRACE_INPUT", "0") == "1")
     # 13/11 (duyệt): câu cuối gửi ra backend/UI ngay sau guardrail (callback on_emit); audit hậu kỳ chạy nền trên đúng câu đã
     # gửi. AUDIT_ASYNC=0: vẫn emit thật nhưng turn() đợi audit xong mới trả về (chẩn đoán). Hết phiên / job đợi audit tối đa
     # AUDIT_DRAIN_TIMEOUT_S rồi ghi audit_status=timeout (không bỏ im lặng).
@@ -254,6 +268,8 @@ class Settings:
                 "planner_guidance": {"dir": self.planner_guidance_dir or None, "fetch_k": self.guidance_fetch_k,
                                      "context_k": self.guidance_context_k, "min_score": self.guidance_min_score,
                                      "max_tokens": self.guidance_max_tokens},
+                "understanding_guidance": {"dir": self.understanding_guidance_dir or None, "max": self.ug_max,
+                                           "allow_expand": self.ug_allow_expand, "trace_input": self.ug_trace_input},
                 "planner_b3_max_steps": self.b3_max_steps,
                 "planner_skip_since": list(self.planner_skip_since), "product_lexicon": self.product_lexicon,
                 "parallel_router": self.parallel_router, "order_qty": self.order_qty, "qwen_extract_base_url": self.qwen_extract_base_url or None,
@@ -320,6 +336,10 @@ def check_variant(variant, s=None):
         raise ValueError("PLANNER_GUIDANCE_DIR chỉ dùng với PLANNER_VARIANT=b2_jev (hướng dẫn cho planner Jev)")
     if s.planner_guidance_dir and not (0 < s.guidance_context_k <= 3 and 0 < s.guidance_fetch_k <= 15 and 0 < s.guidance_max_tokens <= 800):
         raise ValueError("GUIDANCE_CONTEXT_K ≤ 3, GUIDANCE_FETCH_K ≤ 15, GUIDANCE_MAX_TOKENS ≤ 800 (thiết kế 17/11)")
+    if s.understanding_guidance_dir and not 0 < s.ug_max <= 2:
+        raise ValueError("UG_MAX phải 1–2 (vòng đầu 1 để biết guide nào tác động)")
+    if s.understanding_guidance_dir and s.understanding_guidance_dir == s.planner_guidance_dir:
+        raise ValueError("UNDERSTANDING_GUIDANCE_DIR và PLANNER_GUIDANCE_DIR phải là hai gói riêng (đo / quay lui từng tầng)")
     if s.b2_two_tier and not (s.b2tt_max_tool_calls > 0 and s.b2tt_max_decisions > 0):
         raise ValueError("B2_TWO_TIER=1 cần B2TT_MAX_TOOL_CALLS / B2TT_MAX_DECISIONS > 0")
 

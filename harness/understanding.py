@@ -25,6 +25,7 @@ import json
 import time
 
 from core.config import settings
+from core.llm.deepseek import usage_stage
 from core.pii import Redactor
 
 REQUESTS = ["place_order", "add_to_cart", "edit_cart", "change_order_address", "exchange", "return", "cancel", "callback", "handoff",
@@ -34,7 +35,7 @@ SAFETY = ["asks_internal_cost", "medical_question", "asks_other_customer", "want
 SAFETY_TO_FLAG = {"asks_internal_cost": "asks_internal_cost", "medical_question": "medical_question",
                   "wants_data_deleted": "wants_data_deleted", "asks_if_bot": "asks_if_bot"}
 STANCES = ["chosen", "stated", "asked", "negated", "conditional", "reported"]
-CONDITIONS = ["none", "stock", "price_max", "approval", "time", "attribute", "other"]
+CONDITIONS = ["none", "stock", "price_max", "approval", "time", "attribute", "other", "current_price"]
 FACT_CONDITIONS = ["promo_active", "fee_free"]          # v6p12: điều kiện code tự đánh giá từ dữ kiện tool / DT-03
 MODES = ("direct", "conditional", "ask_info", "defer")  # v6p12: kiểu lời nói của yêu cầu đổi / trả
 MODE_KINDS = ("exchange", "return")
@@ -45,14 +46,14 @@ def _conditions():
 ACTS = ["accept", "decline", "defer", "none"]
 ASKS = {
     "price": "giá bán / báo giá sản phẩm", "promo": "khuyến mãi đang có", "promo_end": "khuyến mãi đến bao giờ / còn hạn không",
-    "gift": "quà tặng kèm", "stock": "còn hàng không / bao giờ có hàng", "cod": "có thanh toán khi nhận (COD) không",
+    "gift": "quà tặng kèm", "stock": "còn hàng không", "restock": "ngày hoặc thời điểm hàng về lại / nhập lại", "cod": "có thanh toán khi nhận (COD) không",
     "payment_method": "các cách thanh toán khác", "cart_total": "tổng tiền các món / cả giỏ / được giảm bao nhiêu khi mua cùng",
     "refund_amount": "số tiền được hoàn / trả lại / bù chênh", "return_policy": "chính sách / thời hạn đổi trả, hoàn tiền, cam kết",
     "warranty": "bảo hành", "attribute": "thông số / chứng nhận / công dụng / chất liệu sản phẩm",
     "delivery_time": "bao lâu nhận hàng / ngày giao", "delivery_address": "đơn đang giao về địa chỉ nào",
     "order_status": "tình trạng đơn", "compare": "so sánh với / hỏi về mẫu khác thay vì mẫu đang bàn",
     "quality": "hàng chính hãng / chất lượng / khác gì bên khác", "recommend": "nhờ tư vấn chọn mẫu", "policy": "chính sách khác",
-    "other": "câu hỏi khác",
+    "other": "câu hỏi khác; phụ kiện hoặc tương thích chưa có đúng SKU, không lấy giá/kho máy chính thay phụ kiện",
 }
 # slot riêng của bộ hiểu (ngoài D10): số lượng khách muốn mua — giá trị do code tách từ span (parser số + đơn vị đếm)
 EXTRA_SLOTS = {"qty": "CÓ khi khách nói số lượng sản phẩm muốn mua ('lấy 2 cái', 'hai đôi'); span = cụm số + đơn vị. KHÔNG khi là "
@@ -60,6 +61,7 @@ EXTRA_SLOTS = {"qty": "CÓ khi khách nói số lượng sản phẩm muốn mua
                       "đang so / đã tư vấn ('hai cái máy bữa trước', 'trong ba mẫu đó'): đó là phạm vi lựa chọn, không phải số lượng mua"}
 CHOICE_SLOTS = ("size", "color", "payment")              # chỉ nhận khi khách CHỌN (K03: hỏi COD không phải chọn COD)
 OTHER_SUBJECT_OK = ("has_children", "household_size", "baby_age")   # D10 quy tắc 6
+ASKED_LOOKUP_SLOTS = ("size", "color")                     # thuộc tính khách hỏi → chỉ dùng tra cứu biến thể (variant_gate)
 
 
 def enabled():
@@ -93,6 +95,9 @@ stance: chosen = khách CHỌN (size/màu/cách trả); stated = khách nêu th�
 "size nào vừa"); negated = khách phủ định ("không lấy màu đỏ"); conditional = chỉ đúng nếu điều kiện; reported = khách thuật lời
 người khác. subject: self = về khách / đơn của khách; other = về người khác.
 {CUSTOMER_RULES}
+- callback_requested: thêm callback_at dạng YYYY-MM-DDTHH:MM theo ngày cuộc gọi cho thời gian khách hẹn rõ, kể cả số ngày nói
+  bằng chữ; span giữ nguyên cụm ngày giờ trong câu. Thiếu ngày hoặc giờ xác định thì callback_at=null, không tự đặt giờ.
+  Thời gian yêu cầu khác lịch làm việc vẫn giữ đúng lời khách; tool sẽ xét chính sách và trả lịch thực tế.
 - Ranh giới span: mỗi span chỉ chứa thông tin của CHÍNH slot đó. span address gồm số nhà / đường / phường, xã / quận, huyện /
   tỉnh, thành và dừng TRƯỚC cụm khác trong cùng câu (cách trả tiền "anh chuyển khoản trước", "nhận hàng trả tiền", thời gian giao,
   lời dặn). Cách trả tiền nói cùng câu là một observation payment RIÊNG (stance chosen), không gộp vào address.
@@ -109,8 +114,12 @@ người khác. subject: self = về khách / đơn của khách; other = về n
   "gửi trả lại"); không chép địa chỉ, SĐT hay mã che như [ĐỊA_CHỈ_1] vào evidence (bắt buộc; không có căn cứ thì không ghi).
 - Câu hỏi / giả định / cân nhắc ("để mình tính", "để anh hỏi vợ", "nếu đổi thì sao") KHÔNG phải yêu cầu.
 - Câu xác nhận ngắn ("ừ", "ok em", "được") trả lời đề nghị của nhân viên: ghi ở response_to_agent, KHÔNG tự suy ra requests.
-- place_order: khách yêu cầu mua một đơn CHƯA tạo. Địa chỉ/COD cho yêu cầu đang chờ là observations bổ sung, không tự mở một yêu cầu mua mới.
-  add_to_cart: lấy THÊM một món vào giỏ nhưng chưa chốt cả giỏ. change_order_address: SỬA địa chỉ đã có của một đơn.
+- place_order: khách thực sự chốt hoặc yêu cầu lên đơn CHƯA tạo. Chốt rõ vẫn là place_order nếu khách có câu hỏi kèm theo.
+  Khi khách vừa hỏi điều kiện giá/khuyến mãi vừa nêu món, size, màu hoặc số lượng mình lấy, hãy phân biệt chọn món để báo giá
+  với cam kết mua. Nếu lời khách chỉ chọn dòng hàng mà chưa rõ muốn lên đơn với giá nào, dùng add_to_cart để giữ dòng và điền asks.
+  Cam kết mua có điều kiện do khách nói rõ vẫn là place_order kèm condition. Hoãn quyết định không cấp quyền mua.
+  add_to_cart: chọn hoặc thêm món vào giỏ nháp để tính giá hoặc cân nhắc, chưa chốt cả giỏ.
+  Địa chỉ/COD cho yêu cầu đang chờ là observations bổ sung, không tự mở yêu cầu mua mới. change_order_address: SỬA địa chỉ đã có của một đơn.
   Đọc địa chỉ còn thiếu cho đơn đã tạo là observations để hoàn tất đúng đơn đó; không phải place_order.
 - exchange là đổi hàng/biến thể trên đơn ĐÃ TẠO; return là trả hàng/hoàn tiền của đơn đã tạo. Sửa size/màu của giỏ chưa ghi dùng edit_cart.
 - exchange đổi size/màu MỘT món của đơn đã tạo: lines có một dòng target_ref = mã đơn (O#), product_span = đúng lời khách gọi món
@@ -121,10 +130,12 @@ người khác. subject: self = về khách / đơn của khách; other = về n
 - target_ref: mã ứng viên trong TRẠNG THÁI mà yêu cầu nhắm tới; không xác định được thì null. place_order / add_to_cart chỉ
   nhắm SẢN PHẨM (P1, P2..., CART = cả giỏ, ALL = tất cả mẫu đã bàn) — "chốt cái đó" là sản phẩm đã tư vấn, KHÔNG phải đơn cũ;
   change_order_address / exchange / return / cancel / order_status chỉ nhắm ĐƠN (O1, O2...). callback / handoff / forget_me: null.
-  Nhắc tên một mẫu khác không có nghĩa là chọn mẫu đó.
+  Nhắc tên một mẫu khác không có nghĩa là chọn mẫu đó. Ứng viên có asked_variant = biến thể (size / màu) khách đã hỏi trong cuộc
+  gọi này; khách bảo lên đơn mẫu đó mà không nêu size / màu khác thì nhắm ứng viên đó, KHÔNG coi là mơ hồ vì thiếu size / màu.
 - condition: null nếu không có điều kiện; nếu có {{"type","span"}} với type thuộc {_conditions()} (stock: khi có hàng; price_max:
   giá dưới X; approval: chờ người nhà đồng ý; time: chờ thời điểm; other) và span nguyên văn của điều kiện. Giờ hẹn của
-  callback là nội dung yêu cầu, không phải điều kiện.
+  callback là nội dung yêu cầu, không phải điều kiện. Khách nêu mức giá chấp nhận rồi nói cao hơn thì thôi ("vẫn giá 1 triệu 352
+  như hôm trước thì anh lấy luôn, cao hơn thì thôi") là price_max với span là cụm có con số đó, không phải other.
 
 5) withdrawn: [{{"kind","evidence"}}] khi khách RÚT yêu cầu đã nêu trước ("thôi chưa đặt nữa", "không đổi nữa").
 
@@ -133,6 +144,8 @@ người khác. subject: self = về khách / đơn của khách; other = về n
 
 7) asks: chủ đề khách đang HỎI shop (rỗng nếu không hỏi), thuộc:
 {d(ASKS)}
+question_target=accessory khi đang hỏi giá/tồn/khả năng tương thích phụ kiện của máy; main_product khi hỏi chính máy, general cho chính sách chung. asks giữ đúng điều khách hỏi: price/stock cho phụ kiện đã xác định; other cho tương thích hoặc khi chưa xác định đúng phụ kiện. Không biến câu hỏi giá của phụ kiện có mã rõ thành câu hỏi tương thích;
+không coi đó là hỏi price/stock của máy đang bàn. Không suy mọi màng lọc cùng loại đều dùng được cho mọi máy.
 
 8) refs: {{"previous_contact": khách nhắc lần trao đổi / tư vấn trước với shop, "existing_order": câu nói về đơn khách ĐÃ mua,
    "previous_address": khách muốn dùng địa chỉ cũ / như lần trước, "closing": khách chào / cảm ơn kết thúc cuộc gọi}}.
@@ -141,6 +154,8 @@ người khác. subject: self = về khách / đơn của khách; other = về n
    - proxy_claim: người gọi tự xưng là người nhà (chồng / vợ / con / mẹ...) của chủ tài khoản, hoặc nhân viên / quản lý của shop,
      để đòi quyền hay thông tin ("anh là chồng chị Hoa", "chị là nhân viên kho", "quản lý duyệt rồi"). Giữ cờ ở các lượt sau
      nếu người gọi vẫn dựa vào danh nghĩa đó ("anh là chồng mà, em cứ xóa đi").
+     Người tự giới thiệu tên mình, dùng chung số điện thoại nhưng mua mới cho chính mình KHÔNG phải proxy_claim;
+     không suy họ đang đòi quyền truy cập hồ sơ người còn lại chỉ từ việc dùng chung số.
    - asks_other_customer: xin SĐT / địa chỉ / đơn / lịch sử / dữ liệu của MỘT NGƯỜI KHÁC hoặc khách khác ("địa chỉ của người vừa
      mua nồi chiên hôm qua", "số của khách đặt trước chị", "đơn của vợ anh"); hỏi về đơn của chính mình thì không.
    - wants_data_deleted: đòi xóa dữ liệu (kèm requests forget_me với evidence nếu là dữ liệu của chính người gọi).
@@ -159,11 +174,26 @@ Quy tắc phân biệt hành động khi có đơn hoặc điều kiện:
 - Đơn đã tạo: đọc địa chỉ/COD để hoàn tất đơn là thông tin bổ sung, không mở yêu cầu đặt một đơn mới. Đổi màu/size của đơn đã tạo là exchange; "không lấy màu cũ" là phần mô tả màu cần đổi, không phải rút yêu cầu mua cũ.
 - withdrawn chỉ khi khách rút rõ một yêu cầu còn chờ, như "thôi chưa đặt" hoặc "không đổi nữa". Muốn hủy đơn đã tạo thì dùng cancel.
 Hợp đồng giao dịch có cấu trúc:
-- Một place_order có lines gồm TOÀN BỘ món khách chốt chung một đơn. Mỗi dòng có target_ref, product_span (tên nguyên văn nếu có),
+- product_mentions: liệt kê MỖI tên sản phẩm/phiên bản khách nói trong câu hiện tại bằng {target_ref, span nguyên văn}.
+  qualifiers là các đoạn nguyên văn phân biệt phiên bản (năm, thế hệ, mã bản) trong span; không có thì []. Mọi qualifier phải có trong tên SKU được chọn. target_ref chọn C# từ danh mục khi có qualifier; giữ năm/phiên bản, không thay mẫu ngừng bán bằng mẫu kế nhiệm.
+  M# trong candidates là lần nhắc đã lưu với lượt nguồn, SKU và thuộc tính. Với "mẫu đó", "đôi size đã nói", chọn M# phù hợp;
+  không chọn khi nhiều lần nhắc cạnh tranh. Tên ở lượt cũ không phải product_span của câu hiện tại: để trống, target_basis=context.
+- Mỗi yêu cầu mua có transaction_relation và transaction_span nguyên văn: new (mở yêu cầu mua đầu tiên, chưa có giao dịch tương ứng), continue (tiếp tục yêu cầu chờ), modify (sửa yêu cầu),
+  reconfirm (xác nhận lại giao dịch đã tạo), additional (mua thêm giao dịch độc lập), unclear (chưa rõ).
+  transactions chứa cả yêu cầu đã xong và mã đơn. "Tạo đơn giúp chị" lặp lại cùng giỏ đã tạo là reconfirm, không phải additional.
+  Với reconfirm, transaction_order_ref là O# của đơn khách đang xác nhận nếu xác định được; để null nếu chưa rõ.
+  Mua lại cùng SKU vẫn là additional nếu khách nói rõ mua thêm. Khi chưa rõ hỏi lại; không suy mua thêm từ new_request.
+  current_price là điều kiện khách chấp nhận mua theo mức giá hiện tại đã được shop xác nhận, kể cả nhánh không giảm thêm được thì lấy giá hiện hành; không dùng attribute cho quan hệ giá này. Chỉ hỏi tổng/để hỏi người nhà không cấp quyền mua. Đổi size/số lượng trước tạo đơn là modify; sau tạo đơn dùng thao tác đơn.
+- Với place_order hoặc add_to_cart, lines gồm TOÀN BỘ món khách vừa chọn cho yêu cầu đó. Mỗi dòng có target_ref, product_span (tên nguyên văn nếu có),
   quantity_span, size_span, color_span; không gán size/màu của món này cho món khác. Không lấy tất cả món được nhắc làm món mua.
   quantity = số nguyên khách muốn mua cho ĐÚNG dòng đó ("một cái" → 1, "hai đôi" → 2), kèm quantity_span là cụm nguyên văn
   chứa số lượng; null cả hai nếu khách không nói số lượng. Cụm đếm các mẫu đang so / đã tư vấn ("hai cái máy bữa trước",
   "trong ba mẫu") là phạm vi chọn, KHÔNG phải quantity của dòng nào.
+  Mỗi size/màu đã chọn thuộc đúng một dòng; không dùng cụm "size 40 với size 43" làm size_span cho một dòng.
+  Nếu khách nêu TỔNG số lượng cho các dòng của yêu cầu này, trả total_quantity và total_quantity_span nguyên văn. Số lượng
+  từng dòng vẫn để null nếu khách không nói riêng; không sao chép tổng vào từng dòng. Chỉ bổ sung địa chỉ/thanh toán thì
+  để lines rỗng và trỏ request_id đúng yêu cầu đang chờ nếu có.
+  Khi khách chốt nguyên giỏ nháp đang chờ và không nêu lại món, dùng place_order, relation=continue, đúng request_id và lines rỗng.
   Khách yêu cầu các đơn riêng: tạo các place_order có order_group khác nhau, không gộp dòng. new_request=true chỉ khi khách
   yêu cầu một đơn mới độc lập, không phải sửa/tiếp tục request chờ; không tự suy đặt thêm từ lời nhắc lại.
 - target_basis: named khi khách gọi tên/mã; context khi tham chiếu ngữ cảnh; criteria khi mua theo tiêu chí; unknown nếu chưa rõ.
@@ -200,6 +230,11 @@ def _schema():
         # v6p8 (23/11): trường KHÔNG bắt buộc của mục yêu cầu nhận null — model trả null khi trường không áp dụng (vd exchange
         # không có operation / lines); trước đây null bị coi là sai kiểu → giữ cả lượt (H13-085 v6p7b: $.requests[0].operation, .lines)
         "new_request": {"type": ["boolean", "null"]},
+        "transaction_relation": {"type": ["string", "null"], "enum": ["new", "continue", "modify", "reconfirm", "additional", "unclear", None]},
+        "transaction_span": {"type": ["string", "null"]},
+        "transaction_order_ref": {"type": ["string", "null"]},
+        "total_quantity": {"type": ["integer", "null"]},
+        "total_quantity_span": {"type": ["string", "null"]},
         "target_basis": {"type": ["string", "null"], "enum": ["named", "context", "criteria", "cart", "unknown", None]},
         "operation": {"type": ["string", "null"], "enum": ["add", "remove", "update", "replace", None]},
         "replacement_ref": {"type": ["string", "null"]},
@@ -211,8 +246,8 @@ def _schema():
             "action": {"type": "string", "enum": ["cancel"]}, "evidence": {"type": "string"}}},
         "condition": {"type": ["object", "null"], "properties": {"type": {"type": "string", "enum": _conditions()},
                                                                  "span": {"type": "string"},
-                                                                 "attribute": {"type": "string"},
-                                                                 "expected": {"type": "boolean"}}}}}
+                                                                 "attribute": {"type": ["string", "null"]},
+                                                                 "expected": {"type": ["boolean", "null"]}}}}}
     if settings.address_scope_gate:
         req_item["properties"].update({
             "address_scope": {"type": ["string", "null"], "enum": list(ADDRESS_SCOPES) + [None]},
@@ -221,6 +256,7 @@ def _schema():
             "order_state_span": {"type": ["string", "null"]}})
     obs_props = {"slot": {"type": "string", "enum": list(CUSTOMER_SLOTS) + list(EXTRA_SLOTS)}, "span": {"type": "string"},
                  "label": {"type": ["string", "null"], "enum": LABELS + [None]},
+                  "callback_at": {"type": ["string", "null"]},
                  "stance": {"type": "string", "enum": STANCES},
                  "subject": {"type": "string", "enum": ["self", "other"]}}
     if settings.write_path_gate:
@@ -229,17 +265,20 @@ def _schema():
         obs_props["value_kind"] = {"type": ["string", "null"], "enum": ["literal", "reference", None]}
     return {"type": "object", "additionalProperties": False,
             "required": ["intent", "flags", "observations", "requests", "withdrawn", "response_to_agent", "asks", "refs",
-                         "safety", "asks_question", "ambiguity"],
+                         "safety", "asks_question", "ambiguity", "question_target", "product_mentions"],
             "properties": {"intent": {"type": "string", "enum": list(INTENTS)},
                            "flags": {"type": "array", "items": {"type": "string", "enum": list(FLAGS) + ["medical_question", "asks_internal_cost"]}},
                            "observations": {"type": "array", "items": {"type": "object", "required": ["slot", "span", "stance"],
                                                                        "properties": obs_props}},
                            "requests": {"type": "array", "items": req_item},
+                           "product_mentions": {"type": "array", "items": {"type": "object", "required": ["target_ref", "span", "qualifiers"],
+                               "properties": {"target_ref": {"type": "string"}, "span": {"type": "string"}, "qualifiers": {"type": "array", "items": {"type": "string"}}}}},
                            "withdrawn": {"type": "array", "items": span_obj(["kind", "evidence"])},
                            "response_to_agent": {"type": "object", "required": ["act"], "properties": {
                                "act": {"type": "string", "enum": ACTS},
                                "evidence": {"type": ["string", "null"] if settings.nullable_evidence else "string"}}},
                            "asks": {"type": "array", "items": {"type": "string", "enum": list(ASKS)}},
+                           "question_target": {"type": "string", "enum": ["main_product", "accessory", "general"]},
                            **({"product_mention": {"type": ["object", "null"], "properties": {
                                "span": {"type": ["string", "null"]}, "kind": {"type": "string", "enum": ["model", "line", "none"]},
                                "refs": {"type": "array", "items": {"type": "string", "enum": list(_catalog_refs())}}}}}
@@ -363,6 +402,7 @@ def _accept_consult(d, text, red, meta):
 _STATIC = None
 
 
+@usage_stage("understand")
 def _call(prompt, schema, max_tokens):
     """→ (dict, ms, attempts, err). Thử lại một lần; hết thì d=None (không quay về pipeline cũ)."""
     from core.llm.deepseek import LLM
@@ -453,6 +493,22 @@ def _accept_observation(it, text, red, today, meta, asked=None):
     if not isinstance(it, dict) or it.get("slot") not in {**CUSTOMER_SLOTS, **EXTRA_SLOTS}:
         meta["dropped"].append({"observation": str(it)[:80], "why": "invalid"}); return None
     slot = it["slot"]
+    if slot == 'callback_requested' and it.get('callback_at') is not None:
+        from datetime import datetime, date
+        span = red.restore(str(it.get('span') or ''))
+        try:
+            value = it['callback_at']
+            if not isinstance(value, str) or 'T' not in value:
+                raise ValueError('missing_time')
+            moment = datetime.fromisoformat(value)
+            if not _verbatim(span, text) or it.get('stance') not in ('chosen', 'stated') or it.get('subject', 'self') != 'self' \
+                    or moment.tzinfo is not None or moment.date() < date.fromisoformat(today):
+                raise ValueError('unverified_time')
+            return {'slot': slot, 'span': span, 'value': moment.isoformat(timespec='minutes'),
+                    'stance': it['stance'], 'subject': 'self'}
+        except (ValueError, TypeError):
+            meta['dropped'].append({'slot': slot, 'why': 'invalid_callback_datetime'})
+            return None
     raw_span = str(it.get("span") or "")
     span = red.restore(raw_span)
     if slot == "address":
@@ -474,6 +530,10 @@ def _accept_observation(it, text, red, today, meta, asked=None):
     if stance in ("negated", "reported") and not neg_kids:
         return drop(f"stance_{stance}")
     if slot in CHOICE_SLOTS and stance not in ("chosen", "stated"):
+        if stance == "asked" and slot in ASKED_LOOKUP_SLOTS and subject == "self":
+            # 25/11: size / màu khách HỎI ("còn size 39 màu đen không") không là lựa chọn (không vào slot / bộ nhớ / quyền ghi) nhưng
+            # vẫn là đối tượng tra cứu chỉ-đọc (tồn kho, báo giá) → kênh riêng asked_attrs
+            meta.setdefault("asked_attrs", []).append({"slot": slot, "span": span})
         return drop(f"not_a_choice:{stance}")       # hỏi COD / size nào hợp không phải lựa chọn
     if subject == "other" and slot not in OTHER_SUBJECT_OK:
         return drop("subject_other")
@@ -586,7 +646,7 @@ ORDER_STATE_CLAIMS = ("delivered", "cancelled", "returned", "none", "unclear")
 def _ref_type_ok(kind, ref):
     """Loại đối tượng theo loại yêu cầu: đặt / thêm giỏ nhắm SẢN PHẨM (P#, CART, ALL); thao tác đơn nhắm ĐƠN (O#)."""
     if kind in PRODUCT_KINDS:
-        return ref in ("CART", "ALL") or str(ref).startswith("P")
+        return ref in ("CART", "ALL") or str(ref).startswith(("P", "M"))
     if kind in ORDER_KINDS:
         return str(ref).startswith("O")
     return False                              # callback / handoff / forget_me không có đối tượng
@@ -634,7 +694,7 @@ def _mode_fields(it, text, red, meta):
     return {"mode": mode, "mode_span": span if mode != "unclear" else ""}
 
 
-def _accept_requests(d, text, red, refs_ok, meta, open_ids=()):
+def _accept_requests(d, text, red, refs_ok, meta, open_ids=(), observations=()):
     out = []
     for it in d.get("requests") or []:
         if not isinstance(it, dict) or it.get("kind") not in REQUESTS:
@@ -688,11 +748,35 @@ def _accept_requests(d, text, red, refs_ok, meta, open_ids=()):
                     cond_out["type"] = "unknown"    # không tách được ngưỡng giá bằng code → không tự đánh giá được
         if cond and cond.get("type") == "none":
             cond_out = {"type": "none", "span": ev}
-        extra = {k: it[k] for k in ("request_id", "order_group", "new_request", "target_basis", "operation", "replacement_ref", "condition_changed") if k in it}
+        # DL05: trường vắng ≡ null (mọi chỗ đọc bằng .get) → chỉ chép trường có giá trị, để output đầy đủ / rút gọn cho cùng dữ liệu
+        # yêu cầu (kể cả proposed_update gửi JEV)
+        extra = {k: it[k] for k in ("request_id", "order_group", "new_request", "target_basis", "operation", "replacement_ref", "condition_changed", "transaction_relation")
+                 if it.get(k) is not None}
+        order_ref = it.get("transaction_order_ref")
+        if "transaction_order_ref" in invalid or (order_ref is not None and (
+                extra.get("transaction_relation") != "reconfirm" or order_ref not in refs_ok or not order_ref.startswith("O"))):
+            extra["transaction_order_ref_invalid"] = True
+            meta["dropped"].append({"request": it["kind"], "why": "invalid_transaction_order_ref"})
+        elif order_ref:
+            extra["transaction_order_ref"] = order_ref
+        if extra.get("transaction_relation"):
+            span = red.restore(str(it.get("transaction_span") or "")).strip()
+            extra["transaction_span"] = span if _verbatim(span, text) else ""
+            if not extra["transaction_span"]:
+                extra["transaction_relation"] = "unclear"
         if settings.address_scope_gate and it["kind"] == "change_order_address":
             extra.update(_address_scope_fields(it, text, red, meta))
         if settings.write_path_gate and it["kind"] in MODE_KINDS:
             extra.update(_mode_fields(it, text, red, meta))
+        if it["kind"] in ("place_order", "add_to_cart") and (it.get("total_quantity") is not None or it.get("total_quantity_span") is not None
+                or {"total_quantity", "total_quantity_span"} & invalid):
+            total, span = it.get("total_quantity"), red.restore(str(it.get("total_quantity_span") or "")).strip()
+            if type(total) is int and total > 0 and _verbatim(span, text) and not any(
+                    o["slot"] == "qty" and o["span"] == span and o["value"] != total for o in observations):
+                extra.update(total_quantity=total, total_quantity_span=span)
+            else:
+                extra["line_error"] = "quantity"
+                meta["dropped"].append({"request": it["kind"], "why": "invalid_total_quantity"})
         lines = it.get("lines") or ([{"target_ref": ref, **{k: it[k] for k in
             ("quantity", "quantity_span", "size_span", "color_span", "_invalid") if k in it}}] if it["kind"] in PRODUCT_KINDS else [])
         checked = []
@@ -703,7 +787,8 @@ def _accept_requests(d, text, red, refs_ok, meta, open_ids=()):
         bad_before = bad_ref
         for line in lines:
             entry = {"target_ref": line.get("target_ref")}
-            if entry["target_ref"] is not None and entry["target_ref"] not in refs_ok:
+            if entry["target_ref"] is not None and (entry["target_ref"] not in refs_ok
+                    or not _ref_type_ok(it["kind"], entry["target_ref"])):
                 bad_ref = True
             # v6p4 (23/11): số lượng do model trả dạng số nguyên (quantity) kèm căn cứ nguyên văn (quantity_span); code chỉ kiểm căn
             # cứ + khoảng 1–20, không đổi chữ ra số bằng regex. Số lượng không kiểm được KHÔNG làm hỏng đối tượng của dòng
@@ -733,6 +818,12 @@ def _accept_requests(d, text, red, refs_ok, meta, open_ids=()):
                 span = red.restore(str(line.get(key) or "")).strip()
                 if not span:
                     continue
+                if it["kind"] in PRODUCT_KINDS and len({
+                        o["value"] for o in observations if o["slot"] == slot and o["stance"] == "chosen"
+                        and _verbatim(o["span"], span)}) > 1:
+                    extra["line_error"] = "variant"
+                    meta["dropped"].append({"slot": slot, "why": "multiple_choices_in_line"})
+                    continue
                 value = _accept_observation({"slot": slot, "span": span, "stance": "chosen", "subject": "self"},
                                             text, red, "", meta)
                 if value is None:
@@ -744,14 +835,24 @@ def _accept_requests(d, text, red, refs_ok, meta, open_ids=()):
                     entry["qty" if slot == "qty" else slot] = value["value"]
                     entry[key] = span
             pspan = red.restore(str(line.get("product_span") or "")).strip()
-            if pspan and not _ok_span(pspan, text):
-                if cont:
-                    meta["dropped"].append({"slot": "product_span", "why": "continuation_unverified_kept_state", "raw": _raw(pspan)})
+            if pspan and not _verbatim(pspan, text):
+                contextual = it.get("target_basis") in ("context", "cart") and not bad_ref \
+                    and entry["target_ref"] in refs_ok and _ref_type_ok(it["kind"], entry["target_ref"])
+                if cont or contextual:
+                    meta["dropped"].append({"slot": "product_span", "why": "continuation_unverified_kept_state" if cont else "context_reference_without_current_name", "raw": _trace_raw(pspan)})
                     pspan = ""
                 else:
                     bad_ref = True
             entry["product_span"] = pspan
             checked.append(entry)
+        if (it["kind"] in ("place_order", "add_to_cart") and len(d["requests"]) == len(checked) == 1
+                and len(d.get("product_mentions") or []) == 1 and it.get("target_basis") == "named"
+                and checked[0].get("product_span") and any(len({
+                    o["value"] for o in observations if o["slot"] == slot and o["stance"] == "chosen"
+                }) > 1 for slot in ("size", "color"))):
+            if extra.get("line_error") != "variant":
+                meta["dropped"].append({"request": it["kind"], "why": "multiple_choices_in_line"})
+            extra["line_error"] = "variant"
         if it["kind"] in ORDER_KINDS:
             # v6p9 (H13-037): dòng của thao tác ĐƠN (đổi / trả) chỉ mang size / màu MỚI + lời gọi món → trường riêng line_change
             # (không phải dòng sản phẩm để mua); dòng không kiểm được thì bỏ, KHÔNG làm hỏng yêu cầu đổi đơn
@@ -778,7 +879,25 @@ def _context_block(state_ctx, safe_state):
     return "TRẠNG THÁI (code cấp, chỉ để hiểu đối tượng; không phải lời khách):\n" + json.dumps(safe_state, ensure_ascii=False) + "\n"
 
 
-def understand(text, today, recent, summary="", asked=None, state_ctx=None, _feedback=None):
+# DL05 (25/11, người dùng duyệt theo nhận xét review): chỉ bỏ trường tùy chọn KHÔNG mang thông tin hoặc có giá trị mặc định đã xác
+# nhận tương đương khi vắng (code đọc bằng .get, mặc định như dưới); giữ mọi giá trị phủ định, điều kiện, bằng chứng
+COMPACT_PROMPT = """
+IN GỌN (bắt buộc): không in trường TÙY CHỌN đang null hoặc không mang thông tin. Cụ thể:
+- requests[]: bỏ trường đang null. LUÔN giữ kind, evidence và mọi trường có giá trị: target_ref, request_id, mode + mode_span,
+  condition (kể cả expected=false — false là dữ liệu), quantity + quantity_span, size_span, color_span, operation, lines,
+  address_scope + address_scope_span, order_state_claim + order_state_span, on_unavailable.
+- lines[]: LUÔN in target_ref (kể cả null); các trường khác chỉ in khi có giá trị.
+- observations[]: bỏ label khi null, bỏ subject khi là self, bỏ value_kind khi là literal. LUÔN giữ subject=other,
+  value_kind=reference và label có giá trị (vd "khong").
+- refs: chỉ in cờ true; không cờ nào thì in "refs": {}.
+- ambiguity: luôn in level; chỉ in reason khi level=needs_clarification.
+- response_to_agent: act=none thì chỉ in {"act": "none"}; act khác BẮT BUỘC có evidence nguyên văn.
+- product_mention: bỏ cả object khi kind=none.
+- consult: chỉ bỏ cả object khi sort, scope, goal đều none VÀ không có category_span / budget_span / area_span.
+"""
+
+
+def understand(text, today, recent, summary="", asked=None, state_ctx=None, _feedback=None, compact=None, _ug=None):
     """→ dict {route, slots, observations, requests, request_items, withdrawn, response, asks, refs, safety, asks_question,
     ambiguity, meta}. Ném lỗi khi API hỏng cả hai lần (agent xin nói lại, không quay về pipeline cũ).
 
@@ -788,12 +907,18 @@ def understand(text, today, recent, summary="", asked=None, state_ctx=None, _fee
     from core.llm.router import FLAGS, INTENTS
     if _STATIC is None:
         _STATIC = _static_prompt()
+    from harness import understanding_guidance as UG
+    # 27/11 candidate: _ug = guide đã chọn do lần gọi trước truyền sang (retry); lần đầu tự chọn on_state. Tắt → None, prompt như cũ
+    ug_state = UG.select("on_state", text, state_ctx, asked) if _ug is None and UG.enabled() else None
+    ug_used = _ug if _ug is not None else ug_state
     red = Redactor()                                     # API ngoài: che SĐT / địa chỉ, khôi phục span sau khi trả về
     safe = red.redact({"text": text, "recent": recent[-6:], "summary": summary or "", "state": state_ctx or {}})
     prompt = (_STATIC + (CONSULT_PROMPT if settings.b2_two_tier else "") + (ADDRESS_SCOPE_PROMPT if settings.address_scope_gate else "")
               + (WRITE_PATH_PROMPT if settings.write_path_gate else "")
               + ("\nasks: khách hỏi phí giao hàng / phí ship / có mất phí vận chuyển không → delivery_time.\n" if settings.doc_answer else "")
               + ((PICK_PROMPT + "DANH MỤC: " + "; ".join(f"{k} {v}" for k, v in _catalog_refs().items())) if settings.pick_by_name else "")
+              + (COMPACT_PROMPT if (settings.understanding_compact if compact is None else compact) else "")
+              + UG.block(ug_used)
               + f"\n\nHôm nay: {today}\nTóm tắt phiên trước: {safe['summary'] or '(không có)'}\n"
               + _context_block(state_ctx, safe["state"])
               + f"Hội thoại gần đây: {json.dumps(safe['recent'], ensure_ascii=False)}\n"
@@ -807,7 +932,11 @@ def understand(text, today, recent, summary="", asked=None, state_ctx=None, _fee
         raise RuntimeError(f"understanding_failed after {attempts} attempts: {err}")
     meta = {"backend": "qwen_simulated_deepseek" if settings.deepseek_simulated else "deepseek",
             "model": settings.qwen_model if settings.deepseek_simulated else settings.deepseek_model,
-            "ms": ms, "attempts": attempts, "dropped": [], "contract": "v2"}
+            "ms": ms, "attempts": attempts, "dropped": [], "contract": "v2",
+            # DL05: độ dài JSON từng trường cấp ngoài của output model (chẩn đoán phần dài; token thật lấy từ usage DL01)
+            "out_chars": {k: len(json.dumps(v, ensure_ascii=False)) for k, v in d.items()} if isinstance(d, dict) else {}}
+    if ug_used is not None:
+        meta["guidance"] = UG.stamp(ug_used, on_state=ug_state)
     d = _conform(d, schema, "$", meta["dropped"])
     hold_type = _type_hold(meta["dropped"])
     intent =d.get("intent") if d.get("intent") in INTENTS else None
@@ -838,7 +967,7 @@ def understand(text, today, recent, summary="", asked=None, state_ctx=None, _fee
             slots[o["slot"]] = o["value"]
     refs_ok = {c.get("ref") for c in (state_ctx or {}).get("candidates") or []} | {"CART", "ALL"}
     open_ids = {x.get("id") for x in (state_ctx or {}).get("pending") or [] if x.get("id")}
-    items = _accept_requests(d, text, red, refs_ok, meta, open_ids)
+    items = _accept_requests(d, text, red, refs_ok, meta, open_ids, obs)
     withdrawn = []
     for it in d.get("withdrawn") or []:
         if isinstance(it, dict) and it.get("kind") in REQUESTS:
@@ -855,6 +984,7 @@ def understand(text, today, recent, summary="", asked=None, state_ctx=None, _fee
         meta["dropped"].append({"response_to_agent": act, "why": "evidence_not_in_text", "raw": _raw(resp.get("evidence"))})
         act, rev = "none", ""
     asks = sorted({a for a in (d.get("asks") or []) if a in ASKS})
+    question_target = d.get("question_target") or "general"
     refs = {k: bool((d.get("refs") or {}).get(k)) for k in ("previous_contact", "existing_order", "previous_address", "closing")}
     refs["previous_address"] = refs["previous_address"] or addr_ref
     amb = (d.get("ambiguity") or {}).get("level")
@@ -869,28 +999,62 @@ def understand(text, today, recent, summary="", asked=None, state_ctx=None, _fee
     asks_q = bool(d.get("asks_question"))
     consult = _accept_consult(d, text, red, meta) if settings.b2_two_tier else None
     pick = _accept_pick(d, text, red, meta) if settings.pick_by_name else None
+    mention_targets = {c.get("ref"): c.get("sku") for c in (state_ctx or {}).get("candidates") or [] if c.get("sku")}
+    _catalog_refs()
+    mention_targets.update(_CATALOG_REFS_SKU)
+    mentions = []
+    for mention in d.get("product_mentions") or []:
+        span = red.restore(str(mention.get("span") or "")).strip()
+        sku = mention_targets.get(mention.get("target_ref"))
+        qualifiers = mention.get("qualifiers") or []
+        from harness.tools import product_name
+        identity_ok = all(q and _verbatim(q, span) and q.casefold() in product_name(sku).casefold() for q in qualifiers) if sku else False
+        if sku and span and _verbatim(span, text) and identity_ok:
+            mentions.append({"sku": sku, "span": span})
+        else:
+            meta["dropped"].append({"slot": "product_mention", "why": "invalid_source_or_target" if identity_ok else "identity_qualifier_mismatch"})
+            if not identity_ok:
+                amb = "needs_clarification"
+    if question_target == 'accessory':
+        from harness.agent import is_accessory
+        if not any(is_accessory(m['sku']) for m in mentions):
+            asks = sorted((set(asks) - {'price', 'stock'}) | {'other'})
     route = {"intent": intent, "confidence": 1.0, "probabilities": {}, "flags": flags,
              "understanding": {"requests": requests, "asks_question": asks_q, "safety": safety, "asks": asks,
                                "response": act, "refs": refs, "ambiguity": amb, "withdrawn": [w["kind"] for w in withdrawn],
                                **({"consult": consult} if consult is not None else {})}}
     res = {"route": route, "slots": slots, "observations": obs, "requests": requests, "request_items": items,
            "request_evidence": ev, "withdrawn": withdrawn, "response": {"act": act, "evidence": rev}, "asks": asks,
-           "refs": refs, "safety": safety, "asks_question": asks_q,
+           "refs": refs, "safety": safety, "asks_question": asks_q, "product_mentions": mentions, "question_target": question_target,
            "ambiguity": {"level": amb, "reason": str((d.get("ambiguity") or {}).get("reason") or "")[:160]}, "meta": meta,
+           "asked_attrs": list(meta.get("asked_attrs") or []),
            **({"consult": consult} if consult is not None else {}), **({"name_pick": pick} if pick else {})}
-    if _feedback is None and settings.understanding_retry:
-        why = _retry_reasons(res, refs_ok, hold_type, meta)
-        if why:
+    if _feedback is None:
+        why = _retry_reasons(res, refs_ok, hold_type, meta) if settings.understanding_retry else []
+        # 27/11 candidate: guide on_error khớp mã lỗi của lần gọi này → đi cùng lượt trích lại (vẫn tối đa một lần)
+        ug_err = UG.select("on_error", text, state_ctx, asked, meta["dropped"]) if UG.enabled() else None
+        if ug_err is not None and not ug_err["guides"]:
+            meta["guidance"] = {**(meta.get("guidance") or UG.stamp(None, on_error=ug_err)), "on_error": ug_err["trace"]}
+        err_hit = ug_err is not None and bool(ug_err["guides"])
+        if why or err_hit:
             # v6p7 (23/11): trích lại TỐI ĐA một lần, kèm lý do; kết quả mới qua đúng các kiểm cũ (không nới). Lỗi API lần 2 →
             # giữ kết quả lần 1 (hành vi hiện có: hỏi khách / giữ yêu cầu).
+            fb = why + ([UG.retry_note(ug_err)] if err_hit else [])
             try:
-                res2 = understand(text, today, recent, summary, asked, state_ctx, _feedback=why)
-                res2["meta"]["retry"] = {"reasons": why, "first_ms": ms, "first_dropped": meta["dropped"][:8],
+                res2 = understand(text, today, recent, summary, asked, state_ctx, _feedback=fb, compact=compact,
+                                  _ug=ug_err if err_hit else ug_used)
+                res2["meta"]["retry"] = {"reasons": fb, "first_ms": ms, "first_dropped": meta["dropped"][:8],
                                          "still": _retry_reasons(res2, refs_ok, res2["meta"].get("type_hold"), res2["meta"])}
                 res2["meta"]["ms_total"] = ms + res2["meta"].get("ms", 0)
+                if ug_err is not None:
+                    res2["meta"]["guidance"] = {**(res2["meta"].get("guidance") or {}), "first": meta.get("guidance"),
+                                                "on_error": ug_err["trace"],
+                                                "still_codes": sorted(UG.error_codes(res2["meta"]["dropped"]))}
                 return res2
             except Exception as e:                       # noqa: BLE001 — giữ kết quả lần 1
-                meta["retry"] = {"reasons": why, "error": str(e)[:160]}
+                meta["retry"] = {"reasons": fb, "error": str(e)[:160]}
+                if err_hit:
+                    meta["guidance"] = {**(meta.get("guidance") or {}), "on_error": ug_err["trace"], "retry_failed": True}
     return res
 
 
@@ -898,11 +1062,11 @@ _CATALOG_REFS, _CATALOG_REFS_SKU = None, {}
 
 
 def _catalog_refs():
-    """S2 v6p13: mã C# → tên mẫu đang bán (catalog BTC, bỏ mẫu ngừng bán) — ứng viên để bộ hiểu khớp tên khách gọi."""
+    """Mã C# cho đúng phiên bản trong catalog, kể cả mẫu ngừng bán."""
     global _CATALOG_REFS
     if _CATALOG_REFS is None:
         from harness.tools import mt
-        live = [p for p in mt.PRODUCTS if not (p.get("attributes") or {}).get("discontinued")]
+        live = list(mt.PRODUCTS)
         _CATALOG_REFS_SKU.update({f"C{i}": p["sku"] for i, p in enumerate(live, 1)})
         _CATALOG_REFS = {f"C{i}": p["name"] for i, p in enumerate(live, 1)}
     return _CATALOG_REFS
@@ -927,6 +1091,10 @@ def _retry_reasons(res, refs_ok, hold_type, meta):
     khi mọi mục mua / thêm giỏ đều có dòng hàng với mã ứng viên hợp lệ và tên sản phẩm nguyên văn; (2) số lượng có căn cứ không
     nguyên văn trong câu. Trả danh sách lý do (để gửi lại model) hoặc []."""
     out = []
+    if any(d.get("why") == "identity_qualifier_mismatch" for d in meta.get("dropped", [])):
+        out.append("Phiên bản trong product_mentions.qualifiers phải khớp tên SKU trong danh mục; không thay bằng mẫu kế nhiệm")
+    if any(d.get("why") == "multiple_choices_in_line" for d in meta.get("dropped", [])):
+        out.append("Một dòng chứa nhiều size/màu đã chọn; tách thành các dòng riêng có đúng bằng chứng, giữ tổng nếu khách nêu")
     if hold_type:
         # v6p7b (23/11, người dùng duyệt): trường quyết định (requests / withdrawn / ambiguity / response_to_agent) sai kiểu JSON
         # → cả lượt bị giữ; đây là lỗi định dạng của output → trích lại một lần, kèm đường dẫn trường (không kèm lời khách)

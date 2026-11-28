@@ -17,7 +17,7 @@ def revision(requests, updates=None):
 
 
 def payload_revision(request):
-    state = {key: request.get(key) for key in ("kind", "lines", "condition", "selection", "on_unavailable")}
+    state = {key: request.get(key) for key in ("kind", "lines", "condition", "selection", "on_unavailable", "callback_at", "existing_order_id", "transaction_relation", "additional")}
     if not request.get("selection"):
         state["target"] = request.get("target")
     return hashlib.sha256(json.dumps(state, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
@@ -37,17 +37,56 @@ def _pending(requests, kind, rid=None):
 def _lines(session, requests, item, previous=None):
     out, error = [], None
     source = item.get("lines") or [{"target_ref": item.get("target_ref")}]
-    for line in source:
-        target = requests.refmap.get(line.get("target_ref")) or {}
+    targets = [(ln, requests.refmap.get(ln.get("target_ref")) or {}) for ln in source]
+    total = item.get("total_quantity")
+    inferred = set()
+    if total is not None:
+        if any(t.get("type") != "product" or not t.get("skus") or ln.get("qty_error")
+               or (len(t["skus"]) != 1 and (ln.get("target_ref") not in ("ALL", "CART")
+                   or any(ln.get(k) is not None for k in ("qty", "size", "color")))) for ln, t in targets):
+            return [], "quantity"
+        targets = [(ln, {"type": "product", "skus": (sku,)}) for ln, t in targets for sku in t["skus"]]
+        source = [ln for ln, _ in targets]
+        missing = [i for i, ln in enumerate(source) if ln.get("qty") is None]
+        remaining = total - sum(ln.get("qty") or 0 for ln in source)
+        if remaining == len(missing) or (len(missing) == 1 and remaining > 0):
+            source = [dict(ln, qty=remaining if len(missing) == 1 else 1) if i in missing else ln
+                      for i, ln in enumerate(source)]
+            inferred = set(missing)
+        else:
+            return [], "quantity"
+    for i, (_, target) in enumerate(targets):
+        line = source[i]
         if target.get("type") != "product":
             error = "target_unresolved"
             continue
         for sku in target.get("skus") or ():
-            old = next((x for x in previous or [] if _parent(x["sku"]) == _parent(sku)), {})
-            product, variant = mt._parent(old.get("sku") or sku)
+            matches = [x for x in previous or [] if _parent(x["sku"]) == _parent(sku)]
+            old = matches[0] if len(matches) == 1 else {}
+            product, variant = mt._parent(sku)
+            if not variant and old.get("sku"):
+                product, variant = mt._parent(old["sku"])
+            known = getattr(session, "known", None) or {}
+            remembered_product, remembered_variant = mt._parent(known.get("variant_sku")) if known.get("variant_sku") else (None, None)
+            if not variant and not matches and remembered_variant and remembered_product["sku"] == _parent(sku) \
+                    and all(known.get(key) is None or str(known[key]).casefold() == str(remembered_variant.get(key)).casefold()
+                            for key in ("size", "color")):
+                variant = remembered_variant
             size = line.get("size", (variant or {}).get("size"))
             color = line.get("color", (variant or {}).get("color"))
-            resolved = find_variant(sku, "", size, color) if product and product.get("variants") else sku
+            asked = (getattr(session, "asked_variants", None) or {}).get(_parent(sku)) or set()
+            if size is None and color is None and len(asked) == 1:
+                # 25/11 (a+b, duyệt): khách không nêu size/màu, trong cuộc chỉ HỎI một biến thể của mẫu này → dùng biến thể đó;
+                # câu "đã lên đơn" nêu rõ để khách sửa (agent.used_asked_variant)
+                av = mt._parent(next(iter(asked)))[1] or {}
+                size, color = av.get("size"), av.get("color")
+                session.used_asked_variant = next(iter(asked))
+            if product and product.get("variants"):
+                variants = [v for v in product["variants"] if all(value is None or str(v.get(key)).casefold() == str(value).casefold()
+                            for key, value in (("size", size), ("color", color)))]
+                resolved = variants[0]["variant_sku"] if len(variants) == 1 else None
+            else:
+                resolved = sku
             if resolved is None:
                 resolved, error = _parent(sku), "variant"
             if line.get("qty_error"):
@@ -55,25 +94,89 @@ def _lines(session, requests, item, previous=None):
                 out.append({"sku": resolved, "qty": None, "size": size, "color": color, "qty_error": line["qty_error"]})
                 error = error or "quantity"
                 continue
-            qty = line.get("qty", old.get("qty", 1))
+            mention = next((m for m in getattr(requests, "mentions", []) if m["id"] == line.get("target_ref")), {})
+            inherited_qty = (mention.get("attributes") or {}).get("qty", 1) if item.get("transaction_relation") != "additional" else 1
+            qty = line.get("qty", old.get("qty", inherited_qty))
             if type(qty) is not int or not 1 <= qty <= 20:
                 error = "quantity"
                 continue
-            out.append({"sku": resolved, "qty": qty, "size": size, "color": color})
+            out.append({"sku": resolved, "qty": qty, "size": size, "color": color,
+                        **({"quantity_source": "request_total"} if i in inferred else {})})
     if len({x["sku"] for x in out}) != len(out):
         error = "duplicate_line"
     return out, error
+
+
+def line_quantities(lines):
+    quantities = {}
+    for line in lines:
+        sku, qty = line.get('sku'), line.get('qty', 1)
+        if not sku or type(qty) is not int or qty < 1:
+            return None
+        quantities[sku] = quantities.get(sku, 0) + qty
+    return quantities or None
+
+
+def _has_line_details(item):
+    return any(ln.get("product_span") or any(ln.get(k) is not None for k in ("size", "color", "qty", "qty_error"))
+               for ln in item.get("lines") or [])
+
+
+def _accepts_cart_proposal(requests, u, raw):
+    prop = requests.proposal or {}
+    if (not prop.get("request_id") or prop["kind"] != "place_order" or not prop.get("lines")
+            or (u.get("response") or {}).get("act") != "accept" or u.get("withdrawn")):
+        return False
+    slots = u.get("slots") or {}
+    quantity = sum(line["qty"] for line in prop["lines"])
+    if slots.keys() & {"size", "color"} or slots.get("qty") not in (None, quantity):
+        return False
+    if not raw:
+        return True
+    if len(raw) != 1:
+        return False
+    item = raw[0]
+    if (item["kind"] != "place_order" or item.get("request_id") not in (None, prop["request_id"])
+            or item.get("transaction_relation") not in (None, "continue")
+            or item.get("target_basis") == "named" or _has_line_details(item)
+            or item.get("total_quantity") not in (None, quantity)
+            or (item.get("condition") or {}).get("type") not in (None, "current_price")
+            or any(item.get(k) for k in ("new_request", "order_group", "target_invalid", "line_error", "condition_changed",
+                                         "on_unavailable", "transaction_order_ref", "transaction_order_ref_invalid"))):
+        return False
+    refs = {item.get("target_ref"), *(line.get("target_ref") for line in item.get("lines") or [])} - {None}
+    parents = {_parent(line["sku"]) for line in prop["lines"]}
+    return all((target := requests.refmap.get(ref, {})).get("type") == "product"
+               and {_parent(sku) for sku in target.get("skus") or ()} == parents for ref in refs)
+
+
+def _order_reference_only(item):
+    return item.get("transaction_relation") == "reconfirm" and not any(
+        item.get(k) for k in ("target_ref", "condition", "condition_changed", "on_unavailable", "total_quantity")
+    ) and not _has_line_details(item) and not any(ln.get("target_ref") for ln in item.get("lines") or [])
 
 
 def _created_order_continuation(session, requests, raw):
     """v6p5: mọi mục mua của lượt là place_order / add_to_cart KHÔNG new_request, mỗi mục (và mỗi dòng) nhắm sản phẩm thuộc ĐÚNG MỘT
     đơn tạo trong cuộc, không có sửa giỏ, không còn yêu cầu mua đang chờ → ({order_id}, các mục đã dùng). Theo nhãn + trạng thái."""
     group = [x for x in raw if x.get("kind") in ("place_order", "add_to_cart", "edit_cart")]
-    if not group or not getattr(session, "orders_created", None):
+    from harness.request_state import known_orders
+    orders = known_orders(session)
+    if not group or not orders:
         return None
-    if any(x.get("kind") == "edit_cart" or x.get("new_request") for x in group):
+    if any(x.get("kind") == "edit_cart" or x.get("transaction_relation") in ("additional", "modify", "unclear", "new")
+           or x.get("target_invalid") or x.get("line_error") or x.get("transaction_order_ref_invalid")
+           or (x.get("new_request") and not x.get("transaction_relation")) for x in group):
         return None
-    if any(r["kind"] == "place_order" and r["status"] in PENDING for r in requests.items):
+    explicit = {x.get("transaction_order_ref") for x in group} - {None}
+    if len(explicit) > 1:
+        return None
+    order_ref = requests.refmap.get(next(iter(explicit)), {}) if explicit else {}
+    if explicit and order_ref.get("type") != "order":
+        return None
+    pending = [r for r in requests.items if r["kind"] == "place_order" and r["status"] in PENDING]
+    if any(not (explicit and r["status"] == "held" and r.get("missing") == "transaction_unresolved"
+                and all(x.get("request_id") == r["id"] for x in group)) for r in pending):
         return None
 
     def parents(item):
@@ -86,13 +189,26 @@ def _created_order_continuation(session, requests, raw):
         return out
 
     hits = []
-    for o in session.orders_created:
+    for o in orders:
+        if o.get('status') in ('delivered', 'cancelled', 'returned') or (explicit and o["order_id"] != order_ref["order_id"]):
+            continue
+        recorded = line_quantities(o.get('lines') or [])
+        if explicit and recorded and all(map(_order_reference_only, group)):
+            if all(line_quantities(r.get("lines") or []) == recorded for r in pending):
+                hits.append(o)
+            continue
         skus = {_parent(ln["sku"]) for ln in o.get("lines") or [] if ln.get("sku")} or {_parent(x) for x in o.get("skus") or []}
         if all(parents(x) and parents(x) <= skus for x in group):
+            bindings = [_lines(session, requests, x, o.get("request_lines") or o.get("lines")) for x in group]
+            if any(error for _, error in bindings):
+                continue
+            selected = [ln for lines, _ in bindings for ln in lines]
+            if recorded and line_quantities(selected) != recorded:
+                continue
             hits.append(o)
     if len(hits) != 1:
         return None
-    return {"order_id": hits[0]["order_id"]}, group
+    return {"order_id": hits[0]["order_id"], "lines": hits[0].get("lines")}, group
 
 
 def _created_order_amendment(session, requests, raw):
@@ -128,6 +244,25 @@ def prepare(session, understanding, requests):
     u = copy.deepcopy(understanding)
     plans, seq = [], requests.seq
     raw = u.get("request_items") or []
+    for mention in u.get("product_mentions") or []:
+        requests.remember_product(mention["sku"], mention["span"], session.turn_no)
+        parent = _parent(mention["sku"])
+        ref = requests.product_refs.setdefault(parent, f"P{len(requests.product_refs) + 1}")
+        requests.refmap[ref] = {"type": "product", "skus": (parent,)}
+    for item in raw:
+        for line in item.get("lines") or []:
+            span = line.get("product_span")
+            matches = [m for m in requests.mentions if span and m["turn"] == session.turn_no and m["span"] == span]
+            if len(matches) == 1 and not item.get("target_invalid"):
+                line["target_ref"] = matches[0]["id"]
+            elif item.get("target_basis") == "context" and not item.get("target_invalid"):
+                target = requests.refmap.get(line.get("target_ref")) or {}
+                sources = [m for m in requests.mentions if m["sku"] in target.get("skus", ())]
+                identities = {(m["sku"], m.get("attributes", {}).get("size"), m.get("attributes", {}).get("color")) for m in sources}
+                last_turn = max((m["turn"] for m in requests.mentions), default=None)
+                recent_skus = {m["sku"] for m in requests.mentions if m["turn"] == last_turn}
+                if len(identities) == 1 and len(recent_skus) == 1 and sources[-1]["turn"] == last_turn:
+                    line["target_ref"] = sources[-1]["id"]
     session.amend_created = None
     found = _created_order_amendment(session, requests, raw)
     if found:
@@ -138,6 +273,15 @@ def prepare(session, understanding, requests):
         requests._event("amend_created_order", order_id=amend["order_id"], operation=amend["operation"])
         raw = [x for x in raw if not any(x is y for y in consumed)]
     session.order_continuation = None
+    completes_order = all(x.get("kind") == "place_order" and not _has_line_details(x)
+                          and not any(x.get(k) for k in ("request_id", "new_request", "condition", "condition_changed",
+                                                        "on_unavailable", "line_error", "total_quantity",
+                                                        "transaction_order_ref", "transaction_order_ref_invalid"))
+                          for x in raw) and requests.completion_answer(session, understanding, session.turn_no)
+    if completes_order:
+        u["updates"] = []
+        return u, {"raw": {"request_items": understanding.get("request_items"), "withdrawn": understanding.get("withdrawn")},
+                   "normalized": {"updates": []}, "reasons": ["owned_address_completion"]}
     cont = _created_order_continuation(session, requests, raw)
     if cont:
         # v6p5 (23/11): lời đặt hàng nhắm món đã có trong đơn VỪA tạo (không "đặt thêm") → tiếp tục đơn đó (địa chỉ / thanh toán bổ
@@ -145,17 +289,30 @@ def prepare(session, understanding, requests):
         info, consumed = cont
         session.order_continuation = {**info, "turn": session.turn_no}
         requests._event("continuation_of_created_order", order_id=info["order_id"])
-        raw = [x for x in raw if not any(x is y for y in consumed)]
+        for item in consumed:
+            item['existing_order_id'] = info['order_id']
+            item['transaction_relation'] = 'reconfirm'
     purchases = [x for x in raw if x["kind"] in ("place_order", "add_to_cart", "edit_cart")]
     orders = {}
     for item in purchases:
         key = item.get("order_group") or item.get("request_id") or "current_order"
         orders.setdefault(key, []).append(item)
     grouped = list(orders.values()) + [[x] for x in raw if x["kind"] in WRITE_KINDS and x not in purchases]
+    if _accepts_cart_proposal(requests, u, raw):
+        grouped = []
     for group in grouped:
         item = group[0]
         kind = "place_order" if item["kind"] in ("place_order", "add_to_cart", "edit_cart") else item["kind"]
-        old = None if item.get("new_request") else _pending(requests, kind, item.get("request_id"))
+        relation = item.get("transaction_relation")
+        if kind == "place_order" and relation == "unclear" and item["kind"] == "place_order":
+            selected = {_parent(sku) for part in group for ln in part.get("lines") or []
+                        for sku in (requests.refmap.get(ln.get("target_ref")) or {}).get("skus", ())}
+            competing = [r for r in requests.items if r["kind"] == kind and r["status"] not in ("withdrawn", "superseded", "failed")]
+            competing += [o for o in getattr(session, "orders_created", []) if selected & {_parent(ln["sku"]) for ln in o.get("lines", [])}]
+            if selected and not competing:
+                relation = "new"
+        new_request = relation == "additional" or (not relation and item.get("new_request"))
+        old = None if new_request else _pending(requests, kind, item.get("request_id"))
         seq += old is None
         rid = old["id"] if old else f"R{seq}"
         plan = {"kind": kind, "request_id": rid, "evidence": " / ".join(x["evidence"] for x in group),
@@ -164,11 +321,56 @@ def prepare(session, understanding, requests):
                 "selection": copy.deepcopy((old or {}).get("selection")),
                 "purchase_consent": bool((old or {}).get("purchase_consent")), "error": None,
                 "on_unavailable": copy.deepcopy((old or {}).get("on_unavailable"))}
-        plan["additional"] = bool(item.get("new_request")) or bool((old or {}).get("additional"))
+        plan["additional"] = bool(new_request) or bool((old or {}).get("additional"))
+        plan["transaction_relation"] = relation
+        if item.get('existing_order_id'):
+            plan['existing_order_id'] = item['existing_order_id']
+        if any(x.get("transaction_order_ref") or x.get("transaction_order_ref_invalid") for x in group) and not plan.get("existing_order_id"):
+            plan["error"] = "transaction_unresolved"
+        if kind == "place_order" and relation == "unclear":
+            plan["error"] = "transaction_unresolved"
+        if kind == "place_order" and not plan.get("existing_order_id") and (
+                relation == "reconfirm" or
+                (relation == "modify" and not old and getattr(session, "orders_created", None))):
+            plan["error"] = "created_order_change_unresolved"
         if item.get("request_id") and old is None:
             plan["error"] = "request_unresolved"
         if not old and sum(r["kind"] == kind and r["status"] in PENDING for r in requests.items) > 1:
             plan["error"] = "request_unresolved"
+        delivery_only = old and (u.get("slots") or {}).keys() & {"address", "payment"} and all(
+            x["kind"] == "place_order" and x.get("transaction_relation") in (None, "continue")
+            and not any(x.get(k) for k in ("new_request", "target_invalid", "condition", "condition_changed", "on_unavailable",
+                                            "line_error", "transaction_order_ref", "transaction_order_ref_invalid", "total_quantity"))
+            and not _has_line_details(x)
+            and all(not ref or (not old.get("lines") and x.get("target_basis") != "named")
+                    or (target := requests.refmap.get(ref, {})).get("type") == "product"
+                    and set(map(_parent, target.get("skus", ()))) <= {_parent(ln["sku"]) for ln in old.get("lines", [])}
+                    for ref in [x.get("target_ref"), *(ln.get("target_ref") for ln in x.get("lines") or [])])
+            for x in group)
+        old_lines_only = old and old.get("lines") and all(
+            x["kind"] == "place_order" and x.get("request_id") == old["id"]
+            and x.get("transaction_relation") == "continue" and not x.get("target_ref")
+            and not _has_line_details(x) and not any(ln.get("target_ref") for ln in x.get("lines") or [])
+            and not x.get("target_invalid") and not x.get("condition") and not x.get("condition_changed")
+            and not x.get("on_unavailable") and not x.get("total_quantity") and not x.get("line_error") for x in group)
+        if delivery_only or old_lines_only:
+            plan["action"] = "continue"
+            plan["revision"] = old.get("revision")
+            old_missing = old.get("missing")
+            plan["error"] = plan["error"] or (old_missing if delivery_only or old_missing != "jev_hold" else None)
+            if delivery_only:
+                plan["purchase_consent"] = bool(old.get("intent_authorized"))
+                plan["quote_only"] = bool(old.get("quote_only"))
+            if old_lines_only and not delivery_only and not plan["error"]:
+                plan["purchase_consent"] = True
+            plans.append(plan)
+            continue
+        if cont and plan.get("existing_order_id") and all(map(_order_reference_only, group)):
+            plan["lines"] = [{"sku": sku, "qty": qty} for sku, qty in line_quantities(cont[0]["lines"]).items()]
+            plan["target"] = {"type": "product", "skus": tuple(ln["sku"] for ln in plan["lines"])}
+            plan["purchase_consent"] = True
+            plans.append(plan)
+            continue
         for part in group:
             if part.get("target_invalid"):
                 plan["error"] = "target_unresolved"
@@ -187,6 +389,8 @@ def prepare(session, understanding, requests):
             if kind != "place_order":
                 plan["target"] = copy.deepcopy(requests.refmap.get(part.get("target_ref")))
                 plan["basis"] = "model_context"
+                if kind == 'callback':
+                    plan['callback_at'] = (u.get('slots') or {}).get('callback_requested')
                 if settings.address_scope_gate and kind == "change_order_address":
                     plan.update({k: part.get(k) for k in ("address_scope", "address_scope_span", "order_state_claim", "order_state_span")})
                 if settings.write_path_gate and kind in ("exchange", "return"):
@@ -213,7 +417,14 @@ def prepare(session, understanding, requests):
                     plan["error"] = error or plan["error"]
                     if operation != "add":
                         plan["lines"].remove(matches[0])
-                    plan["lines"].extend(additions)
+                    for addition in additions:
+                        existing = [ln for ln in plan["lines"] if ln["sku"] == addition["sku"]]
+                        if operation == "add" and len(existing) == 1 and type(addition.get("qty")) is int and type(existing[0].get("qty")) is int:
+                            existing[0]["qty"] += addition["qty"]
+                            if existing[0]["qty"] > 20:
+                                plan["error"] = "quantity"
+                        else:
+                            plan["lines"].append(addition)
                 else:
                     plan["error"] = "cart_operation_unresolved"
             else:
@@ -227,6 +438,8 @@ def prepare(session, understanding, requests):
                     plan["purchase_consent"] = True
                 else:
                     plan["lines"].extend(x for x in additions if x["sku"] not in {v["sku"] for v in plan["lines"]})
+                    if not any(x["kind"] == "place_order" for x in group):
+                        plan["purchase_consent"] = False
                 selection = requests.selection_criteria(session, u)
                 if selection:
                     # v6p4 (23/11): yêu cầu chọn theo tiêu chí chỉ nhận số lượng gắn vào dòng của chính yêu cầu (quantity có căn cứ),
@@ -241,7 +454,12 @@ def prepare(session, understanding, requests):
                 basis = part.get("target_basis") or ("named" if session.turn_mentioned else "context")
                 plausible = {v["skus"][0] for k, v in requests.refmap.items() if k.startswith("P") and v.get("type") == "product"}
                 accepted = (u.get("response") or {}).get("act") == "accept" and requests.proposal
-                if basis == "unknown" or (basis == "context" and len(plausible) > 1 and not old and not accepted and not selection):
+                group_target = requests.refmap.get(part.get('target_ref')) or {}
+                group_selected = part.get('target_ref') in ('ALL', 'CART') and len(additions) > 1 \
+                    and {_parent(x['sku']) for x in additions} == set(group_target.get('skus') or ())
+                source_refs = [ln.get("target_ref") for ln in part.get("lines") or []] or [part.get("target_ref")]
+                sourced = bool(source_refs) and all(any(m["id"] == ref for m in requests.mentions) for ref in source_refs)
+                if basis == "unknown" or (basis == "context" and len(plausible) > 1 and not old and not accepted and not selection and not group_selected and not sourced):
                     plan["error"] = "target_unresolved"
                 # v6p6 (23/11): lời TIẾP TỤC đúng yêu cầu đang mở đã có đối tượng rõ, không nêu món mới (vd chỉ bổ sung thanh toán) →
                 # giữ đối tượng cũ dù model gắn basis=named mà câu không nhắc tên (H13-025 lượt 3). Yêu cầu cũ còn mơ hồ (chưa có
@@ -254,9 +472,38 @@ def prepare(session, understanding, requests):
                     plan["error"] = "target_unresolved"
                 plan["basis"] = basis
         if kind == "place_order":
+            from harness.request_state import known_orders
+            matching = [o for o in known_orders(session) if o.get('status') not in ('delivered', 'cancelled', 'returned')
+                        and {_parent(x['sku']) for x in o.get('lines') or []} & {_parent(x['sku']) for x in plan['lines']}]
+            if matching and not plan.get('existing_order_id') and not new_request and not old:
+                plan['error'] = plan['error'] or 'transaction_unresolved'
+            plan["error"] = next((x["line_error"] for x in group if x.get("line_error")), plan["error"])
+            used_ids = set()
+            old_lines = (old or {}).get("lines") or []
+            for line in plan["lines"]:
+                previous = [ln for ln in old_lines if ln["sku"] == line["sku"] and ln.get("line_id") not in used_ids]
+                if not previous and len(old_lines) == len(plan["lines"]) == 1:
+                    previous = old_lines
+                line_id = previous[0].get("line_id") if len(previous) == 1 else None
+                if not line_id:
+                    number = 1
+                    occupied = used_ids | {ln.get("line_id") for ln in old_lines}
+                    while f"{rid}:L{number}" in occupied:
+                        number += 1
+                    line_id = f"{rid}:L{number}"
+                line["line_id"] = line_id
+                used_ids.add(line_id)
+                sources = [ln.get("target_ref") for part in group for ln in part.get("lines") or []]
+                antecedents = [m for m in requests.mentions if m["id"] in sources and _parent(m["sku"]) == _parent(line["sku"])]
+                antecedent = antecedents[0]["id"] if len(antecedents) == 1 else (previous[0].get("mention_id") if len(previous) == 1 else None)
+                if not plan["error"]:
+                    line["mention_id"] = requests.remember_product(line["sku"], plan["evidence"], session.turn_no, antecedent,
+                        {key: line.get(key) for key in ("size", "color", "qty")})
             plan["target"] = {"type": "product", "skus": tuple(x["sku"] for x in plan["lines"])} if plan["lines"] else None
             if not plan["target"] and not plan["selection"]:
-                plan["error"] = "target_unresolved"
+                plan["error"] = plan["error"] or "target_unresolved"
+        if kind != "place_order":
+            plan["error"] = next((x["line_error"] for x in group if x.get("line_error")), plan["error"])
         plans.append(plan)
     for withdrawn in u.get("withdrawn") or []:
         old = _pending(requests, withdrawn["kind"], withdrawn.get("request_id"))
@@ -266,14 +513,21 @@ def prepare(session, understanding, requests):
     touched = {p["request_id"] for p in plans}
     prop, response = requests.proposal, u.get("response") or {}
     if prop and response.get("act") in ("accept", "decline", "defer") and not plans:
-        old = _pending(requests, prop["kind"])
+        old = _pending(requests, prop["kind"], prop.get("request_id"))
+        scoped = "request_id" in prop
+        stale = prop.get("carried") or (scoped and (not old or payload_revision(old) != prop["payload_revision"]))
         seq += old is None
         plan = {"kind": prop["kind"], "request_id": old["id"] if old else f"R{seq}",
                 "action": "update" if response["act"] == "accept" else "withdraw", "target": prop.get("target"),
-                "lines": [{"sku": sku, "qty": (prop.get("revision") or {}).get("qty", 1)} for sku in (prop.get("target") or {}).get("skus", ())],
+                "lines": copy.deepcopy((old or {}).get("lines", []) if stale else prop["lines"]) if scoped else
+                [{"sku": sku, "qty": (prop.get("revision") or {}).get("qty", 1)} for sku in (prop.get("target") or {}).get("skus", ())],
                 "condition": (old or {}).get("condition"), "selection": (old or {}).get("selection"),
                 "evidence": response.get("evidence"), "purchase_consent": response["act"] == "accept", "basis": "accepted_proposal",
-                "proposal_revision": prop.get("revision"), "error": "accept_stale" if prop.get("carried") else None}
+                "proposal_revision": prop.get("revision"), "error": "accept_stale" if stale else None}
+        if scoped and old:
+            plan.update({k: old.get(k) for k in ("additional", "transaction_relation", "on_unavailable")})
+            if stale:
+                plan["target"] = old.get("target")
         plans.append(plan); touched.add(plan["request_id"])
     if not u.get("error") and (u.get("ambiguity") or {}).get("level") != "needs_clarification":
         for old in requests.items:
@@ -302,6 +556,13 @@ def prepare(session, understanding, requests):
     for plan in plans:
         if sum(p["request_id"] == plan["request_id"] for p in plans) > 1:
             plan["error"] = "conflicting_request_updates"
+        if plan["kind"] == "place_order" and not plan.get("error") and plan.get("purchase_consent"):
+            old = _pending(requests, "place_order", plan["request_id"])
+            same_purchase = old and old.get("intent_authorized") and payload_revision(old) == payload_revision(plan)
+            if (plan["action"] != "withdraw" and not same_purchase and not plan.get("existing_order_id")
+                    and not plan.get("condition") and not plan.get("proposal_revision")
+                    and {"price", "promo", "cart_total"}.intersection(u.get("asks") or ())):
+                plan.update(purchase_consent=False, quote_only=True)
     for i, plan in enumerate(plans):
         ref = f"U{i + 1}"
         if plan.get("target"):
@@ -383,9 +644,15 @@ def apply(requests, session, u, gate, turn):
             requests.items.append(old)
         allowed = decision["decision"] == "open_or_update_request" and not decision.get("error") and not plan.get("error")
         data = {k: copy.deepcopy(v) for k, v in plan.items() if k not in ("request_id", "action", "error", "status", "write_gate")}
+        old.pop("quote_only", None)
         old.update(data, turn=turn, source="semantic_customer_request", semantic=True)
         old["missing"] = plan.get("error") or ("jev_hold" if not allowed else None)
-        old["intent_authorized"] = allowed and (plan["kind"] != "place_order" or bool(plan.get("purchase_consent")))
+        old['gate_source'] = decision.get('source')
+        if plan["kind"] == "place_order" and not allowed:
+            old["purchase_consent"] = bool(plan["action"] == "continue" and not plan.get("error")
+                                           and (u.get("response") or {}).get("act") not in ("defer", "decline")
+                                           and old.get("intent_authorized"))
+        old["intent_authorized"] = allowed and (plan["kind"] != "place_order" or bool(old.get("purchase_consent")))
         old["status"] = ("conditional" if old.get("condition") else "open") if old["intent_authorized"] else "held"
         old["revision"] = plan.get("proposal_revision") or (plan.get("revision") if plan["action"] == "continue" else None) or (requests.selection_revision(session, (plan.get("target") or {}).get("skus", ()))
                             if plan["kind"] == "place_order" else None)
@@ -397,7 +664,7 @@ def apply(requests, session, u, gate, turn):
             old["write_gate"] = {"request_id": rid, "evidence_turn": turn, "target_ref": plan["target_ref"],
                                  "revision": decision["revision"], "selected_request_id": rid,
                                  "payload_revision": payload_revision(old)}
-        else:
+        elif not (allowed and old.get("quote_only")):
             old_held.append(old)
         if plan["kind"] in ORDER_KINDS:
             old.update(target_basis="model_context" if plan.get("target") else None, target_block=None,

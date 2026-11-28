@@ -52,7 +52,7 @@ DEFER_REASONS = ("safety", "missing_source", "tool_error", "conflict")
 # ask (enum bộ hiểu) → các handler trả lời có nguồn của bảng (cùng code với dòng trả lời B1)
 ASK_HANDLERS = {
     "price": ("quote",), "promo": ("quote",), "promo_end": ("quote",), "stock": ("quote",), "compare": ("quote",),
-    "gift": ("quote", "gift_status"), "cod": ("cod_check",), "cart_total": ("cart_total",), "refund_amount": ("refund_amount",),
+    "gift": ("quote", "gift_status"), "restock": ("quote",), "cod": ("cod_check",), "cart_total": ("cart_total",), "refund_amount": ("refund_amount",),
     "return_policy": ("policy_answer",), "payment_method": ("policy_answer",), "delivery_time": ("policy_answer",),
     "policy": ("policy_answer",), "other": ("policy_answer",), "quality": ("policy_answer",),
     "warranty": ("warranty_fact", "policy_answer"), "attribute": ("attr_check", "policy_peek"),
@@ -82,6 +82,7 @@ _POLICY_EV = frozenset({"policy", "window"})
 TOPIC_EVIDENCE = {
     "price": _PRICE_EV, "promo": _PRICE_EV, "promo_end": _PRICE_EV, "compare": _PRICE_EV, "gift": _PRICE_EV,
     "stock": frozenset({"tool:inventory.check"}),           # kho đọc trực tiếp (view báo giá luôn đọc kèm inventory.check)
+    "restock": frozenset({"tool:inventory.check"}),
     "recommend": _PRICE_EV,
     "budget": _PRICE_EV,
     "cod": frozenset({"tool:pricing.get_quote", "tool:pricing.quote_order", "vetted_block"}),   # cod_ok / cod_limit là mẫu cố định
@@ -156,6 +157,8 @@ class Turn:
 
     def product_ref(self, ref):
         t = self.s.reqs.refmap.get(ref) if ref else None
+        if t is None and ref and ref in self.purchase_variant_refs():
+            return {"type": "product", "skus": (ref,), "exact_variant": True}
         if t is None and ref and ref in self.order_target_parents():
             return {"type": "product", "skus": (ref,)}       # SKU cha của đối tượng yêu cầu (do code dẫn xuất, ngoài danh sách ứng viên)
         return t if t and t.get("type") == "product" and len(t.get("skus") or ()) == 1 else None
@@ -170,6 +173,19 @@ class Turn:
             if r["kind"] == "place_order" and r.get("selection"):
                 out |= {_parent(x) for x in r["selection"].get("skus") or () if x}
         return out
+
+    def purchase_variant_refs(self):
+        refs = set()
+        for r in self.active_requests():
+            if (self.s.reqs.hold or r["kind"] != "place_order" or not r.get("semantic")
+                    or not r.get("intent_authorized") or r.get("existing_order_id") or r.get("selection")):
+                continue
+            by_parent = {}
+            for line in r.get("lines") or []:
+                sku = line["sku"]
+                by_parent.setdefault(_parent(sku), set()).add(sku)
+            refs.update(sku for group in by_parent.values() if len(group) > 1 for sku in group)
+        return refs
 
     def selection_reads_missing(self):
         """v6p1: các SKU trong tập so sánh của yêu cầu chọn theo tiêu chí còn chưa có báo giá trong lượt (→ ref để đọc)."""
@@ -217,6 +233,11 @@ class Turn:
         X_COMPLETE_ADDRESS — khách đọc địa chỉ cho đơn VỪA tạo trong cuộc còn thiếu địa chỉ (tiếp tục yêu cầu đặt hàng đã thực
         hiện, như dòng R29 của B1)."""
         u, s, out = self.c.u or {}, self.s, []
+        full = getattr(s, 'u_turn', None) or {}
+        if (s.reqs.hold or getattr(s, 'proxy_caller', False) or full.get('error')
+                or (full.get('ambiguity') or {}).get('level') == 'needs_clarification'
+                or set(full.get('safety') or ()) & {'proxy_claim', 'asks_other_customer', 'prompt_injection'}):
+            return out
         if "cancel" in (u.get("requests") or []) and T.PREDS["has_any_order"](self.c):
             out.append("X_CANCEL")
         from core.config import settings
@@ -317,18 +338,70 @@ def _variant(t, sku):
     return t.s._target_variant(sku, t.c.text)
 
 
+def _size_group_quote(t, a):
+    """Báo giá theo nhóm size cùng phụ thu: nhóm phụ thu thấp nhất là giá chính (SKU đại diện, không ghi như lựa chọn của khách); mỗi
+    nhóm khác thêm size_groups[] {sizes, giá} — mọi giá đều từ pricing.get_quote. Thiếu dữ liệu → None (giữ đường hỏi size)."""
+    from harness import variant_gate as VG
+    from harness.tools import mt
+    s, c = t.s, t.c
+    if "quote" in c.facts:
+        return None
+    p, _ = mt._parent(a["target"])
+    known = a.get("known") or {}
+    rel = [x for x in (p or {}).get("variants") or []
+           if all(VG._norm(x.get(f)) == VG._norm(v) for f, v in known.items()) and x.get("variant_sku")]
+    excl = VG._promos_excluding(p or {}, getattr(s, "today", None)) if p else set()
+    groups = {}
+    for x in rel:
+        groups.setdefault(VG._sig(x, excl), []).append(x)
+    if len(groups) < 2:
+        return None
+    rep = lambda xs: next((x for x in xs if x.get("stock")), xs[0])["variant_sku"]          # noqa: E731
+    deltas = sorted(groups)
+    sizes = lambda xs: sorted({x.get("size") for x in xs}, key=VG._order)                  # noqa: E731
+    q = s._quote(rep(groups[deltas[0]]), "advised")
+    if q.get("final_price_vnd") is None:
+        return None
+    others = []
+    for d in deltas[1:]:
+        o = s._quote(rep(groups[d]), "alternative")
+        if o.get("final_price_vnd") is None:
+            return None
+        others.append({"sizes": sizes(groups[d]), "final_price_vnd": o["final_price_vnd"]})
+    q.update(representative=True, name=a["name"] + "".join(f" {VG.FIELD_VI.get(f, f)} {v}" for f, v in known.items()),
+             base_sizes=sizes(groups[deltas[0]]), size_groups=others)
+    t.quotes[q["sku"]] = q
+    t.stock[q["sku"]] = {"in_stock": q.get("in_stock"), "qty": q.get("stock_qty"), "restock_expected": q.get("restock_expected")}
+    c.facts["quote"] = q
+    goals = ["out_of_stock"] if q.get("in_stock") is False else ["quote"]
+    if q.get("in_stock") is False:
+        c.facts["restock_expected"] = q.get("restock_expected")
+    T._price_claim_target(c, q)
+    if s.focus is None or _parent(s.focus) != _parent(a["target"]):
+        s.focus, s.focus_by = a["target"], "planner"             # mẫu gốc: biến thể đại diện không là lựa chọn của khách
+    c.goals += [g for g in goals if g not in c.goals]
+    return {"status": "ok", "goals": goals, "result": {"sku": q["sku"], "final_price_vnd": q["final_price_vnd"],
+                                                       "size_groups": others, "use": "size_group_quote"}}
+
+
 def _read_quote(t, req_ref, ref):
     p = t.product_ref(ref)
     if p is None:
         return {"status": "blocked", "missing": ["valid_product_ref"]}
     s, c = t.s, t.c
-    sku = _variant(t, p["skus"][0])
+    sku = p["skus"][0] if p.get("exact_variant") else _variant(t, p["skus"][0])
     for_commit = _parent(sku) in t.order_target_parents()
     if settings.b2_two_tier and not for_commit:
         # bước 2 (18/11): ĐỌC ≠ CÔNG BỐ. Giá / KM phụ thuộc thuộc tính biến thể khách chưa nói → không phát giá mẫu gốc; ghi lý do +
         # trường còn thiếu cho planner (chọn clarify_field). Mọi biến thể liên quan như nhau → báo giá ngay bằng SKU đại diện.
         from harness import variant_gate as VG
         a = VG.analyze(s, sku, c.text)
+        if a["state"] == "needs" and a.get("fields") == ["size"]:
+            # 25/11 (SAMPLE-04): giá chỉ còn phụ thuộc SIZE (phụ thu / KM loại trừ size) → báo giá ngay theo nhóm size cùng chữ ký
+            # giá (mỗi nhóm một lời gọi pricing.get_quote, tool tự áp KM đúng size), không bắt khách nói size mới được biết giá
+            ranged = _size_group_quote(t, a)
+            if ranged is not None:
+                return ranged
         if a["state"] in ("needs", "unavailable"):
             t.withheld = {**(getattr(t, "withheld", None) or {}), a["target"]: a}
             return {"status": "ok", "goals": [], "result": {"sku": a["target"], "price_withheld": True,
@@ -341,6 +414,11 @@ def _read_quote(t, req_ref, ref):
         VG.present(q, a)
     t.quotes[sku] = q
     t.stock[sku] = {"in_stock": q.get("in_stock"), "qty": q.get("stock_qty"), "restock_expected": q.get("restock_expected")}
+    if q.get('discontinued'):
+        c.facts['discontinued_name'] = q['name']
+        c.facts['successor_name'] = T._A().product_name(q['successor_sku']) if q.get('successor_sku') else None
+        if 'discontinued' not in c.goals:
+            c.goals.append('discontinued')
     if for_commit and not any(a in t.asks() for a in ("price", "promo", "stock")):
         # bằng chứng cho yêu cầu đặt hàng (như B1 đọc trong executor): không thành block báo giá riêng trong câu trả lời
         return {"status": "ok", "goals": [], "result": {"sku": sku, "final_price_vnd": q.get("final_price_vnd"),
@@ -350,10 +428,11 @@ def _read_quote(t, req_ref, ref):
     first = "quote" not in c.facts
     if first:
         c.facts["quote"] = q
-        if q.get("in_stock") is False:
-            goals.append("out_of_stock"); c.facts["restock_expected"] = q.get("restock_expected")
-        else:
-            goals.append("quote")
+        if not (q.get("discontinued") and q.get("successor_sku")):
+            if q.get("in_stock") is False:
+                goals.append("out_of_stock"); c.facts["restock_expected"] = q.get("restock_expected")
+            else:
+                goals.append("quote")
         T._price_claim_target(c, q)                 # khách nhắc giá khác: chỉ giải thích khi có provenance (dùng chung B1)
         if s.focus is None or _parent(s.focus) != _parent(sku):
             s.focus, s.focus_by = sku, "planner"
@@ -408,6 +487,8 @@ def _clarify_field(t, req_ref, ref):
     a = VG.analyze(s, p["skus"][0], c.text)
     if a["state"] != "needs" or field not in (a.get("fields") or []):
         return {"status": "blocked", "missing": ["field_not_needed"], "result": {"state": a["state"]}}
+    if field == "size" and (c.facts.get("quote") or {}).get("size_groups"):
+        return {"status": "blocked", "missing": ["quoted_by_size_group"]}   # đã báo đủ giá theo nhóm size trong lượt
     asks = [x for x in t.pending_asks() if x in PRICE_ASKS] or [x for x in t.asks() if x in PRICE_ASKS] or ["price"]
     prev = getattr(s, "pending_clarify", None) or {}
     same = prev.get("target") == a["target"] and prev.get("field") == field
@@ -483,7 +564,7 @@ def _read_stock(t, req_ref, ref):
     p = t.product_ref(ref)
     if p is None:
         return {"status": "blocked", "missing": ["valid_product_ref"]}
-    sku = _variant(t, p["skus"][0])
+    sku = p["skus"][0] if p.get("exact_variant") else _variant(t, p["skus"][0])
     inv = t.s.tools.call("inventory.check", sku=sku)
     t.stock[sku] = {"in_stock": inv.get("in_stock"), "qty": inv.get("qty"), "restock_expected": inv.get("restock_expected")}
     goals = []
@@ -502,6 +583,12 @@ def _read_order(t, req_ref, ref):
         return {"status": "blocked", "missing": ["valid_order_ref"]}
     s, c = t.s, t.c
     t.orders = list(s._customer_orders())
+    from harness.request_state import known_orders
+    for record in known_orders(s):
+        current = next((o for o in t.orders if o.get('order_id') == record['order_id']), None)
+        if current:
+            record.update({k: current[k] for k in ('sku', 'qty', 'price_vnd', 'total_vnd', 'address', 'status') if k in current})
+            record['lines'] = [{k: line[k] for k in ('sku', 'qty', 'price_vnd') if k in line} for line in current.get('lines') or []]
     informational = bool({"order_status", "delivery_address"} & set(t.asks())) or c.it == "order_status" or not t.order_ops_active()
     goals = []
     if informational:
@@ -954,8 +1041,26 @@ def _answer_ask(t, req_ref, ref):
     if topic not in t.asks():
         return {"status": "blocked", "missing": ["ask_not_detected"]}
     c, s, n = t.c, t.s, len(t.c.goals)
+    if topic == 'restock':
+        c.facts['restock_asked'] = True
+    if topic == 'delivery_address':
+        c.facts['delivery_address_asked'] = True
     if topic == "other":
         return _answer_other(t)
+    if topic == 'cart_total' and not any(r['kind'] == 'place_order' for r in t.pending_requests()):
+        from harness.request_state import _order_skus
+        matches = [o for o in s.orders_created if set(_order_skus(o)) == set(s.cart) and s.cart]
+        current_qty = c.slots.get('qty')
+        if len(matches) == 1 and (current_qty is None or current_qty == sum(ln.get('qty', 1) for ln in matches[0].get('lines') or [])):
+            _read_order(t, None, None)
+            order = next((o for o in t.orders if o.get('order_id') == matches[0]['order_id']), None)
+            if order and type(order.get('total_vnd')) is int:
+                c.goals += [g for g in s._orders_view([order], c.facts) if g not in c.goals]
+                t.answered.append(topic)
+                outcome = {'outcome': 'answered', 'reason': 'created_order_total',
+                           'evidence': [{'kind': 'tool:order.status', 'ref': order['order_id']}]}
+                t.ask_outcome[topic] = outcome
+                return {'status': 'ok', 'goals': c.goals[n:], 'result': {'topic': topic, 'outcome': 'answered'}, 'ask_outcome': outcome}
     if settings.b2_two_tier and topic in PRICE_ASKS:
         wh = _variant_withhold(t)
         if wh:
@@ -1055,7 +1160,9 @@ def _answer_other(t):
     common_goals = [g for g in t.common["goals"] if g in COMMON_RESPONSE_GOALS]
     if settings.doc_answer and not (t.policy and "policy_answer" in c.goals) and not common_goals:
         # S3 v6p14: câu hỏi `other` đọc câu nguyên văn trong tài liệu (model chỉ chọn số thứ tự câu); không có câu nào → no_info như cũ
-        da = T.doc_answer(c, about=(c.mentioned or [s.focus])[-1] if (c.mentioned or s.focus) else None)
+        about = (c.mentioned or [s.focus])[-1] if (c.mentioned or s.focus) else None
+        accessory = (getattr(s, "u_turn", None) or {}).get("question_target") == "accessory"
+        da = T.doc_answer(c, sku=about if accessory else None, about=about)
         if da:
             c.facts["policy"] = (c.facts.get("policy") or []) + da["policy"]
             c.facts["doc_answer"] = {"sentences": da["sentences"], "unknown": da["unknown"]}
@@ -1196,7 +1303,7 @@ def _commit_request(t, req_ref, ref):
         return _commit_order_op(t, r, ref)
     n = len(c.goals)
     if kind == "callback":
-        w = c.slots.get("callback_requested")
+        w = r.get('callback_at') or c.slots.get("callback_requested")
         if not w:
             pw = T._A().extractor.parse_relative_datetime(c.text, s.today)
             w = f"{pw[0]}T{pw[1] or '09:00'}" if pw else None
@@ -1273,7 +1380,9 @@ def _multi_line_variant(t, o):
     color = lcolor or slots.get("color")
     if not size and not color:
         return None, None, "new_size"
-    named = set(A.find_products(pspan)) if pspan else set()
+    from harness.textnorm import strip_accents
+    norm = lambda value: ' '.join(strip_accents(str(value)).casefold().split())
+    named = {p['sku'] for p in A.mt.PRODUCTS if pspan and norm(pspan) in norm(p['name'])}
     cands = []
     for sku in dict.fromkeys(ln.get("sku") for ln in o.get("lines") or [] if ln.get("sku")):
         parent, ov = A.mt._parent(sku)
@@ -1376,8 +1485,11 @@ def _order_op_check(t, r, ref):
         if current and T._A().fold(current) == T._A().fold(address):
             ctx["mode"] = "no_change"
         return None, ctx
-    if len({ln.get("sku") for ln in o.get("lines") or []}) > 1:
-        return {"status": "blocked", "missing": ["multi_line_order"], "clarify_fn": "handoff_multi_line"}, ctx
+    multi_line = len({ln.get("sku") for ln in o.get("lines") or []}) > 1
+    if multi_line:
+        from harness import order_ext
+        if kind != 'exchange' or not order_ext.line_sku_enabled():
+            return {"status": "blocked", "missing": ["multi_line_order"], "clarify_fn": "handoff_multi_line"}, ctx
     if oid not in t.windows:
         return {"status": "blocked", "missing": [f"check_window:{t.oref_of(oid)}"]}, ctx
     d = t.windows[oid]
@@ -1397,6 +1509,11 @@ def _order_op_check(t, r, ref):
     if new_sku is None:
         return {"status": "blocked", "missing": [miss], "clarify": ["ask_variant" if miss == "variant" else "ask_new_size"],
                 "clarify_facts": {"current_variant": product_name(o["sku"])}}, ctx
+    if multi_line:
+        lines = [line for line in o.get('lines') or [] if _parent(line.get('sku')) == _parent(new_sku)]
+        if len(lines) != 1 or int(lines[0].get('qty') or 1) != 1:
+            return {'status': 'blocked', 'missing': ['multi_line_order'], 'clarify_fn': 'handoff_multi_line'}, ctx
+        ctx['line_sku'] = lines[0]['sku']
     vref = next((k for k, v in t.vrefs.items() if v["sku"] == new_sku), None)
     if vref is None:
         t.variant_refs()                       # chỉ đăng ký ref V# (ánh xạ tất định, không tool)
@@ -1470,6 +1587,19 @@ def _place_order_check(t, r, ref):
                     "clarify_facts": {"need_variant_for": product_name(sku)}}, {}
         resolved.append(rv)
     ctx = {"resolved": resolved, "picked": picked, "mode": "write", "cheaper_target": cheaper}
+    if r.get('existing_order_id'):
+        if not s.reqs.authorized_payload(r):
+            return {'status': 'blocked', 'missing': ['authorize:semantic_payload_changed']}, ctx
+        if t.orders is None:
+            return {'status': 'blocked', 'missing': ['read_order']}, ctx
+        from harness.request_updates import line_quantities
+        order = next((o for o in t.orders if o.get('order_id') == r['existing_order_id']), None)
+        if not order or order.get('status') in ('cancelled', 'returned', 'delivered'):
+            return {'status': 'blocked', 'missing': ['order_target'], 'clarify': ['ask_purchase_relation']}, ctx
+        if line_quantities(order.get('lines') or []) != line_quantities(r.get('lines') or []):
+            return {'status': 'blocked', 'missing': ['order_lines_incomplete'], 'clarify': ['ask_purchase_relation']}, ctx
+        ctx.update(mode='existing_order', dup=order)
+        return None, ctx
     if not r.get("additional"):
         dup, rel = s._order_overlap(resolved)
         if dup is not None and rel == "same":
@@ -1481,11 +1611,13 @@ def _place_order_check(t, r, ref):
             return {"status": "blocked", "missing": ["confirm_additional_order"], "clarify_fn": "additional_order",
                     "dup": dup["order_id"], "rel": rel, "resolved": resolved}, ctx
     missing = []
+    exact = t.purchase_variant_refs()
     for rv in resolved:
-        if rv not in t.quotes:
-            missing.append(f"read_quote:{_ref_of(t, rv)}")
-        if rv not in t.stock:
-            missing.append(f"read_stock:{_ref_of(t, rv)}")
+        read_ref = rv if rv in exact else _ref_of(t, rv)
+        if rv not in t.quotes or (rv in exact and type(t.quotes[rv].get("final_price_vnd")) is not int):
+            missing.append(f"read_quote:{read_ref}")
+        if rv not in t.stock or (rv in exact and type(t.stock[rv].get("in_stock")) is not bool):
+            missing.append(f"read_stock:{read_ref}")
     if missing:
         return {"status": "blocked", "missing": missing}, ctx
     return None, ctx
@@ -1533,6 +1665,11 @@ def evaluate_condition(t, r, ctx):
     typ = cond.get("type")
     if not typ or (r["kind"] == "callback" and typ == "time"):
         return None
+    if typ == "current_price":
+        quotes = [t.quotes.get(sku) for sku in ctx.get("resolved") or []]
+        if quotes and all(q and q.get("final_price_vnd") is not None for q in quotes):
+            return {"state": "executor", "detail": ["current_price_executor_rechecks"], "goals": [], "facts": {}}
+        return {"state": "missing_evidence", "detail": ["quote_for_current_price"], "goals": [], "facts": {}}
     resolved = list(ctx.get("resolved") or ([ctx["new_sku"]] if ctx.get("new_sku") else []))
     text = cond.get("span") or None
     if typ == "stock":
@@ -1678,7 +1815,7 @@ def readiness(t, r):
     elif r["kind"] in ORDER_OP_KINDS:
         obs, ctx = _order_op_check(t, r, None)
     elif r["kind"] == "callback":
-        has_time = bool(t.c.slots.get("callback_requested")) or bool(T._A().extractor.parse_relative_datetime(t.c.text, s.today))
+        has_time = bool(r.get('callback_at') or t.c.slots.get("callback_requested")) or bool(T._A().extractor.parse_relative_datetime(t.c.text, s.today))
         obs = None if has_time else {"status": "blocked", "missing": ["callback_time"]}
     else:
         obs = None
@@ -1724,7 +1861,7 @@ def _commit_order_op(t, r, ref):
             return {"status": "blocked", "missing": [f"authorize:{getattr(s, '_req_why', None)}"],
                     "clarify": s._blocked_goals("change_order_address", c.facts, ["confirm_old_address"], orders=t.orders)}
         address = ctx["address"]
-        args = dict(order_id=oid, action="update_address", reason=f"địa chỉ mới: {address}")
+        args = dict(order_id=oid, action="update_address", reason=f"địa chỉ mới: {address}", new_address=address)
         update_key = (oid, "update_address", address)
         if update_key in s.__dict__.setdefault("unresolved_updates", set()):
             s._why("order_update_blocked_unresolved", str(update_key))
@@ -1756,10 +1893,14 @@ def _commit_order_op(t, r, ref):
         args = dict(order_id=oid, action="return", reason="khach yeu cau tra hang")
     else:
         if ctx["action"] == "exchange_size":
-            s.pending_size = str(((s.u_turn or {}).get("slots") or {}).get("size") or s.pending_size).upper()
+            variant = T._A().mt._parent(ctx['new_sku'])[1] or {}
+            if variant.get('size') is not None:
+                s.pending_size = str(variant['size']).upper()
         req = s._req_ok("exchange", target=tgt, unique_target=unique, revision={"new_variant": ctx["new_sku"]},
                         in_stock=(t.stock.get(ctx["new_sku"]) or {}).get("in_stock") is True, req_id=r["id"])
         args = dict(order_id=oid, action=ctx["action"], new_variant_sku=ctx["new_sku"])
+        if ctx.get('line_sku'):
+            args['line_sku'] = ctx['line_sku']
     if not req:
         return {"status": "blocked", "missing": [f"authorize:{getattr(s, '_req_why', None)}"],
                 "clarify": s._blocked_goals(kind, c.facts, None, orders=t.orders) or []}
@@ -1806,6 +1947,17 @@ def _commit_place_order(t, r, ref):
         r["target"] = {"type": "product", "skus": tuple(resolved)}
         r["revision"] = {**(r.get("revision") or {}), **s.reqs.selection_revision(s, resolved)}
         s.reqs._event("cheaper_target_from_tool", id=r["id"], sku=resolved[0])
+    if ctx['mode'] == 'existing_order':
+        order, n = ctx['dup'], len(c.goals)
+        c.goals += [g for g in s._orders_view([order], c.facts) if g not in c.goals]
+        s.reqs.settle(r, 'confirmed_success', {'continuation_of': order['order_id'], 'via': 'order.status'})
+        got = s.reqs.completion_for(s)
+        if got and got[1]['order_id'] == order['order_id']:
+            c.goals += [g for g in _complete_address(t) or [] if g not in c.goals]
+        elif not order.get('address'):
+            s.reqs.q_intent.append(('complete', order['order_id']))
+            c.goals += [g for g in ['ask_address'] if g not in c.goals]
+        return {'status': 'ok', 'goals': c.goals[n:], 'result': {'continuation_of': order['order_id'], 'via': 'order.status'}}
     if ctx["mode"] == "continuation":
         dup = ctx["dup"]
         n = len(c.goals)
@@ -2110,7 +2262,10 @@ def ambiguous_hold_goals(t):
         if ws:
             t.c.facts.update(ws)
             return ["ask_which_order"]
-    return ["ask_prior_contact" if (t.s.u_turn or {}).get("refs", {}).get("previous_contact") else "ask_repeat"]
+    prior = (t.s.u_turn or {}).get("refs", {}).get("previous_contact")
+    if prior and t.s.focus is not None and "opening_returning" in t.c.goals:
+        return []         # 25/11: đã nối được lần liên hệ trước (bộ nhớ / nối kênh) — câu chào nối tiếp đã nêu mẫu, không hỏi lại
+    return ["ask_prior_contact" if prior else "ask_repeat"]
 
 
 def _ref_of(t, sku):
@@ -2184,6 +2339,8 @@ def _clarify(t, req_ref, ref):
     (bước bị chặn `nothing_to_clarify`, không kết thúc lượt — planner đọc / thực hiện tiếp). Không rơi về câu chính sách chung.
     Không ghi gì (trừ chuyển nhân viên đơn nhiều dòng — scope công khai)."""
     s, c, n = t.s, t.c, len(t.c.goals)
+    if getattr(t, "pending_asks", lambda: [])():
+        return {"status": "blocked", "missing": ["answer_customer_questions_first"]}
     r = t.request(req_ref) if req_ref else None
     if r is None and not req_ref:
         last = next((o for o in reversed(t.steps) if o["status"] == "blocked" and o.get("request_ref")), None)
@@ -2196,11 +2353,19 @@ def _clarify(t, req_ref, ref):
     elif r is None:
         return {"status": "blocked", "missing": ["nothing_to_clarify:no_request"]}
     elif r.get("semantic") and r["status"] == "held":
-        if r.get("missing") in ("target_unresolved", "cart_line_unresolved"):
+        if r["kind"] == "callback":
+            c.facts["pending_callback"] = r.get("callback_at")
+            g = ["confirm_callback_time"]
+        elif r.get("missing") in ("transaction_unresolved", "created_order_change_unresolved"):
+            g = ["ask_purchase_relation"]
+        elif r.get("missing") in ("target_unresolved", "cart_line_unresolved"):
             names = [T._A().product_name(v["skus"][0]) for k, v in s.reqs.refmap.items()
                      if k.startswith("P") and v.get("type") == "product"]
             c.facts["which_products"] = list(dict.fromkeys(names))[:4]
             g = ["ask_which_product"] if len(c.facts["which_products"]) > 1 else ["ask_product"]
+        elif r.get("missing") == "variant":
+            c.facts['need_variant_for'] = ', '.join(T._A().product_name(line['sku']) for line in r.get('lines') or [])
+            g = ['ask_variant']
         elif not r.get("missing") and not r.get("purchase_consent") and r.get("lines"):
             # v6p5 (23/11): giỏ nháp khách CHƯA đồng ý đặt (không thiếu gì) — không xin khách "nói lại"; có điều kiện tồn kho thì
             # tra kho rồi theo nhánh khách đã dặn (H13-031/032)
@@ -2273,12 +2438,21 @@ def _complete_address(t):
     from harness import tool_outcome
     from harness.request_state import _parents_of, _parent as par
     s, c = t.s, t.c
+    full = getattr(s, 'u_turn', None) or {}
+    if (s.reqs.hold or getattr(s, 'proxy_caller', False) or full.get('error')
+            or (full.get('ambiguity') or {}).get('level') == 'needs_clarification'
+            or set(full.get('safety') or ()) & {'proxy_claim', 'asks_other_customer', 'prompt_injection'}):
+        return None
     got = s.reqs.completion_for(s)
     if not got:
         return None
     cb, o = got
+    if cb["via"] == "answer_address":
+        current = next((order for order in t.orders or [] if order["order_id"] == o["order_id"]), None)
+        if not current or current.get("address") or current.get("status") in ("cancelled", "returned", "delivered", "shipped"):
+            return ["contract_error"]
     address = cb["value"]
-    args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}")
+    args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}", new_address=address)
     key = (o["order_id"], "update_address", address)
     if key in s.__dict__.setdefault("unresolved_updates", set()):
         s._why("order_update_blocked_unresolved", str(key))
@@ -2293,6 +2467,8 @@ def _complete_address(t):
     o["address"] = address
     done_par = {par(k) for k in (o.get("skus") or [o["sku"]])}
     for x in s.reqs.active("place_order"):
+        if x.get('semantic') and x.get('existing_order_id') != o['order_id']:
+            continue
         if x["turn"] == s.reqs.turn and (x["target"] is None or _parents_of(x["target"]) <= done_par):
             s.reqs.settle(x, "confirmed_success", {"continuation_of": o["order_id"], "via": "address_completion"})
     s.known["address"] = address
@@ -2317,10 +2493,10 @@ def _finish(t, req_ref, ref):
 # ---------------------------------------------------------------------- ngữ cảnh giá: mua riêng vs trong giỏ (13/11 vòng giỏ)
 
 PRICE_ASKS = ("price", "promo", "promo_end", "compare", "gift")      # khách hỏi giá / KM của một mẫu = giá MUA RIÊNG
-ASKED_IN_QUOTE = ("stock", "promo", "promo_end", "gift")             # F1 (+gift F1b): chủ đề khối báo giá phải trả lời thành lời
+ASKED_IN_QUOTE = ("stock", "restock", "promo", "promo_end", "gift")             # F1 (+gift F1b): chủ đề khối báo giá phải trả lời thành lời
 PRODUCT_ASKS = frozenset({"price", "promo", "promo_end", "stock", "compare", "gift", "recommend"})   # F2
 ORDER_GOAL_DONE = ("order_created", "order_exists", "order_partial", "order_unresolved", "order_failed", "confirm_order",
-                   "confirm_new_price", "ask_variant", "out_of_stock", "cod_limit")
+                   "confirm_new_price", "ask_variant", "ask_payment", "out_of_stock", "cod_limit")
 
 
 def _ask_suspended(t, sus):
@@ -2576,7 +2752,7 @@ def reconcile_price_context(t):
 
 # ---------------------------------------------------------------------- chi phí tool tối đa của một bước (patch cuối 13/11)
 
-_QUOTE_TOPICS = ("price", "promo", "promo_end", "stock", "compare", "gift")
+_QUOTE_TOPICS = ("price", "promo", "promo_end", "stock", "restock", "compare", "gift")
 
 
 def _cart_cost(t):

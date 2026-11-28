@@ -19,6 +19,7 @@ kiểm bước có trong danh mục hiện tại.
 import time
 
 from core.config import settings
+from core.llm.deepseek import system_one_jev, usage_stage
 from core.pii import Redactor
 from harness import plan_primitives as P
 from harness.tools import product_name as _pname
@@ -308,9 +309,21 @@ def options(t):
                                "thêm vào giỏ trong lượt này. Chỉ đọc: không thêm / bớt món, không tạo đơn, không suy số lượng. Tool: "
                                "pricing.quote_order (+ giá từng mẫu chưa đọc trong lượt). Giỏ không đổi từ lần báo trước trong lượt thì bước này "
                                "không còn trong danh mục.")
+    variant_refs = t.purchase_variant_refs()
+    pending_checkout_steps = set()
     for r in t.pending_requests():
         tgt = s.reqs._target_name(r["target"]) or "chưa rõ đối tượng"
         rd = P.readiness(t, r)
+        if (variant_refs and r["id"] not in t.addressed and r["turn"] == s.turn_no
+                and any(line["sku"] in variant_refs for line in r.get("lines") or [])):
+            pending_checkout_steps.update((f"commit_request:{r['id']}", f"clarify:{r['id']}"))
+            for step in rd["detail"]:
+                action, _, ref = parse_step(step)
+                if action in ("read_quote", "read_stock") and ref in variant_refs:
+                    if action == "read_stock" and f"read_quote:{ref}" in rd["detail"]:
+                        continue
+                    desc[step] = f"{action} của đúng biến thể {_pname(ref)} ({ref}) trong giỏ đã chốt. Chỉ đọc, không ghi."
+                    pending_checkout_steps.add(step)
         if settings.jev_write_gate and r["kind"] == "place_order" and (r.get("condition") or {}).get("type") == "attribute" \
                 and r.get("target") and (r.get("condition_evidence") or {}).get("turn") != s.turn_no:
             desc[f"read_condition:{r['id']}"] = (f"ĐỌC TOOL catalog.search thuộc tính có điều kiện của đúng sản phẩm trong yêu cầu {r['id']}; "
@@ -436,6 +449,9 @@ def options(t):
             if st.startswith(("read_quote:", "read_stock:")):
                 removed[st] = "clarify_target_before_read"
                 del desc[st]
+    if "finish" in desc and pending_checkout_steps.intersection(desc):
+        removed["finish"] = "purchase_evidence_or_response_pending"
+        del desc["finish"]
     steps = list(desc)
     parsed = legacy
     return {"step": steps, "desc": desc, "display": {x: display_of(x) for x in steps}, "removed": removed,
@@ -514,6 +530,7 @@ def to_canonical(step, opts):
 
 # ---------------------------------------------------------------------- bộ quyết định
 
+@usage_stage("plan")
 def jev_decide(state, opts):
     """MỘT Choice trên danh mục bước nguyên tử đã gắn đối tượng (v4). → {"step", "confidence", "backend", "ms"}.
     Lỗi → raise (vòng lặp dừng, không fallback)."""
@@ -530,7 +547,7 @@ def jev_decide(state, opts):
     from typesafe_sdk import Choice
     from harness.question_classifiers.jev_slots import _client
     q = {"next_step": Choice(instructions=INSTRUCTIONS, criteria=shown)}
-    r = _client().system_one(state=state, questions=q, model=settings.jev_model)
+    r = system_one_jev(_client(), state=state, questions=q, model=settings.jev_model)
     ch = r.choices["next_step"]
     return {"step": to_canonical(ch.choice, opts), "shown": ch.choice, "confidence": {"next_step": float(ch.confidence)},
             "backend": f"jev:{settings.jev_model}", "ms": int((time.perf_counter() - t0) * 1000)}
@@ -546,6 +563,11 @@ def run(c, decider=None):
     t = P.Turn(c)
     t.reuse_quotes = True              # patch cuối 13/11: dùng lại view báo giá đã đọc trong lượt; trần tool cứng; nghĩa vụ phản hồi giỏ
     t.decisions = []
+    completion = getattr(s.reqs, "completion", None) or {}
+    if (completion.get("via") == "answer_address" and "X_COMPLETE_ADDRESS" in t.extra_requests()
+            and settings.b2_max_tool_calls >= 2):
+        t.run("read_order", why="address_answer_order")
+        t.run("commit_request", "X_COMPLETE_ADDRESS", why="address_answer_order")
     # 17/11 candidate kho hướng dẫn: truy hồi MỘT lần cho lượt (sau bộ hiểu, trước mọi quyết định Jev); tắt → status disabled
     from harness import guidance as G
     t.guidance = G.for_turn(c)
@@ -641,6 +663,20 @@ def run(c, decider=None):
                     and P._parent(sku) not in {P._parent(x) for x in t.quotes} \
                     and t.tool_calls + 2 <= settings.b2_max_tool_calls:
                 t.run("read_quote", None, ref, "complete_named_price_scope")
+    drafts = [r for r in s.reqs.items if r.get("quote_only") and r.get("turn") == s.turn_no
+              and r["status"] == "held" and not r.get("missing") and [line["sku"] for line in r["lines"]] == s.cart]
+    if (len(drafts) == 1 and not s.reqs.hold and s.reqs.turn_act not in ("decline", "defer")
+            and not any(goal in c.goals for goal in ("order_created", "order_exists", "order_unresolved"))):
+        if "cart_total" not in c.goals and t.tool_calls + P.step_cost(t, "report_cart", None, None) <= settings.b2_max_tool_calls:
+            t.run("report_cart", why="purchase_needs_confirmation")
+        if "cart_total" in c.goals and (c.facts.get("cart") or {}).get("items"):
+            from harness.tools import product_name
+            draft = drafts[0]
+            c.facts["proposal"] = {"request_id": draft["id"], "skus": [line["sku"] for line in draft["lines"]],
+                                   "names": [product_name(line["sku"]) for line in draft["lines"]]}
+            if "confirm_order" not in c.goals:
+                c.goals.append("confirm_order")
+            result = "stop"
     P.reconcile_price_context(t)       # 13/11 vòng giỏ: giá mua riêng vs giá trong giỏ trước khi render (không gọi tool)
     order_gate = P.apply_order_gate(t)   # F8 (13/11): yêu cầu đặt bị cổng chặn → xin xác nhận, không ghi
     if order_gate and order_gate.get("goals") and result is None:
@@ -729,4 +765,6 @@ def _halt(t, stop):
             t.c.goals.append("ask_repeat")
             g = "ask_repeat"
         t.steps.append({"action": "halt_ask_reply", "status": "ok", "goals": [g], "asks": pend, "tools": []})
+    if not _has_content(t.c) and t.purchase_variant_refs():
+        t.c.goals.append("contract_error")
     t.halt_tool_calls = len(t.s.tools.log) - n_tools      # phải = 0 (kiểm ở E0 V22); ghi trace thay vì làm đổ lượt

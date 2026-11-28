@@ -22,7 +22,8 @@ def _str(v):
 _SUCCESS = {
     "order.create": lambda a, r: _str(r.get("order_id")) and r.get("status") == "created" and _money(r.get("total_vnd")),
     "order.update": lambda a, r: r.get("order_id") == a.get("order_id") and r.get("status") in ("pickup_scheduled", "updated")
-                                 and (a.get("action") is None or r.get("action") == a.get("action")),
+                                 and (a.get("action") is None or r.get("action") == a.get("action"))
+                                 and ('new_address' not in a or isinstance(a['new_address'], str) and r.get('address') == a['new_address'].strip()),
     "schedule.callback": lambda a, r: _str(r.get("callback_id")) and _str(r.get("callback_at")),
     # handoff thành công = đã XẾP HÀNG cho nhân viên (status queued), không phải đã có người xử lý xong.
     "handoff.transfer": lambda a, r: _str(r.get("ticket_id")) and r.get("status") == "queued",

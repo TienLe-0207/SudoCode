@@ -17,6 +17,7 @@ import re
 import time
 
 from core.config import settings
+from core.llm.deepseek import usage_stage
 from harness.textnorm import find_money, fold
 
 # goal do LLM compose (không mang dữ kiện giao dịch); mọi goal khác là block code render
@@ -54,6 +55,12 @@ def _ref_check(goal, F, tool_log, call_log):
         oid = (F.get("order") or {}).get("order_id")
         made = {(c.get("result") or {}).get("order_id") for c in _confirmed(call_log, "order.create")}
         return bool(oid) and oid in made
+    if goal == 'order_status' and any('total_vnd' in o or 'price_vnd' in o for o in F.get('orders') or []):
+        return all(got('order.status', lambda r, a: any(
+            source.get('order_id') == order.get('order_id') and all(order.get(key) is None or order[key] == source.get(key)
+                for key in ('sku', 'qty', 'price_vnd', 'total_vnd', 'address'))
+            and order.get('lines', []) == [{k: line[k] for k in ('sku', 'qty', 'price_vnd') if k in line} for line in source.get('lines') or []]
+            for source in r.get('orders') or []), call_log) for order in F.get('orders') or [])
     if goal == "order_updated" and F.get("update"):
         u = F["update"]
         # đúng đơn + đúng thao tác (đổi / trả) + mọi số tiền phát ngôn khớp response của CHÍNH lời gọi đó
@@ -285,6 +292,7 @@ def _sources(plan, asks, focus=None):
     return policy, attrs
 
 
+@usage_stage("render")
 def _compose(plan, blocks_text, policy, attrs, leads, backend, meta):
     from core.llm.deepseek import LLM
     h = plan.get("honorific") or "anh/chị"
@@ -343,7 +351,9 @@ def render(plan, tool_log, call_log, gen_backend, asking, asks=None, focus=None)
     if set(goals) & set(COMPOSE_GOALS) or policy or attrs:
         comp["used"] = True
         comp["backend"] = gen_backend
-        if gen_backend in ("qwen", "deepseek"):
+        if gen_backend in ("qwen", "deepseek") and not (policy or attrs):
+            comp["skipped"] = "no_choices"      # DL02 (25/11): chỉ còn chọn câu mở đầu → dùng câu mặc định, bỏ ~1,4 s gọi LLM
+        elif gen_backend in ("qwen", "deepseek"):
             try:
                 d = _compose(plan, " ".join(stmt + ques), policy, attrs, leads, gen_backend, comp)
                 if d.get("lead") in leads:
@@ -381,8 +391,10 @@ def render(plan, tool_log, call_log, gen_backend, asking, asks=None, focus=None)
     for a in att:
         by_prod.setdefault(a["product"], []).append(a["text"])
     attr_txt = " ".join(f"Mẫu {p} {', '.join(ts)}." for p, ts in by_prod.items())
-    text = _join([lead] + stmt + [attr_txt, policy_txt] + ques)
+    parts = [lead] + stmt + [attr_txt, policy_txt] + ques
+    text = _join(parts)
     ms = int((time.perf_counter() - t0) * 1000)
-    return {"text": text, "blocks": [{"id": b["id"], "kind": b["kind"], "question": b["question"]} for b in blocks],
+    return {"text": text, "parts": [p for p in parts if p and p.strip()],
+            "blocks": [{"id": b["id"], "kind": b["kind"], "question": b["question"]} for b in blocks],
             "blocked": blocked, "policy_refs": [{"id": p["id"], "chunk": p["chunk"]} for p in pol],
             "attribute_refs": [{"id": a["id"], "key": a["key"]} for a in att], "compose": comp, "total_ms": ms}

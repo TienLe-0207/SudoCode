@@ -5,7 +5,9 @@ DIEU-CHINH-DE.md mục 3 cho phép thêm tool riêng khi vẫn giữ tool chuẩ
 dưới đây đổi đúng trạng thái `_ORDERS` mà `order.create` / `order.status` dùng (nên `order.status` sau khi gọi KHÁC mock gốc — có
 chủ ý) và tính lại giá / KM bằng `pricing_quote_order` của chính mock.
 
-Bật bằng ORDER_EXT_TOOLS=1 (mặc định TẮT → hành vi như cũ). Mỗi hàm nhận `mt` (module mock của tiến trình gọi: ToolBox trực tiếp
+Bật hai tool riêng bằng ORDER_EXT_TOOLS=1 (mặc định TẮT → hành vi như cũ). Tham số `new_address` của order.update là phần mở rộng
+địa chỉ có cấu trúc: lớp tool lưu trạng thái và order.status đọc lại; reset xóa trạng thái đó. Không truyền tham số này thì giữ mock gốc.
+Mỗi hàm nhận `mt` (module mock của tiến trình gọi: ToolBox trực tiếp
 hoặc MCP server) để hai đường cho cùng kết quả.
 
 Ràng buộc (theo review 23/11): chỉ đơn trạng thái `created`; từ chối khi SKU đích khớp nhiều đơn vị (không có mã dòng); từ chối bỏ
@@ -114,12 +116,31 @@ def line_sku_enabled():
     return os.environ.get("LINE_SKU_UPDATE", "0") == "1"
 
 
-def order_update(mt, order_id, action, new_variant_sku=None, reason=None, on=None, line_sku=None):
+def order_status(mt, order_id=None, customer_phone=None):
+    result = mt.order_status(order_id=order_id, customer_phone=customer_phone)
+    addresses = getattr(mt, '_ADDRESS_UPDATES', {})
+    return {**result, 'orders': [{**order, **({'address': addresses[order['order_id']]} if order['order_id'] in addresses else {})}
+                                for order in result.get('orders') or []]}
+
+
+def order_update(mt, order_id, action, new_variant_sku=None, reason=None, on=None, line_sku=None, new_address=None):
     """v6p15 (24/11, duyệt): order.update của BTC + tham số RIÊNG tùy chọn `line_sku` (DIEU-CHINH-DE mục 3: được thêm tham số).
-    Không có line_sku → gọi đúng mt.order_update (cùng kết quả mock, mục 10). Có line_sku → đổi size / sản phẩm cho ĐÚNG đơn vị đó
+    Không có line_sku/new_address → gọi đúng mt.order_update (cùng kết quả mock, mục 10). Có line_sku → đổi size / sản phẩm cho ĐÚNG đơn vị đó
     của đơn nhiều dòng: cùng kiểm tra và cùng dạng ticket như mock (phí DT-03, chênh lệch), chỉ khác giá gốc lấy từ dòng được chọn
     (mock luôn lấy giá đơn vị đầu). Như mock: chỉ tạo ticket, không sửa đơn."""
     kw = {"on": on} if on else {}
+    if new_address is not None:
+        if action != 'update_address' or not isinstance(new_address, str) or not new_address.strip() or line_sku:
+            return {'error': 'invalid_address_update'}
+        result = mt.order_update(order_id, action, reason=reason, **kw)
+        if result.get('status') == 'updated' and result.get('order_id') == order_id:
+            if not hasattr(mt, '_ADDRESS_UPDATES'):
+                mt._ADDRESS_UPDATES = {}
+            mt._ADDRESS_UPDATES[order_id] = new_address.strip()
+            if order_id in mt._ORDERS:
+                mt._ORDERS[order_id]['address'] = new_address.strip()
+            return {**result, 'address': new_address.strip()}
+        return result
     if not line_sku:
         return mt.order_update(order_id, action, new_variant_sku=new_variant_sku, reason=reason, **kw)
     on = on or mt.REF
@@ -151,6 +172,7 @@ def order_update(mt, order_id, action, new_variant_sku=None, reason=None, on=Non
 
 
 LINE_SKU_PROP = {"type": "string", "description": "Tham số riêng của nhóm (tùy chọn): SKU của dòng cần đổi trong đơn nhiều dòng."}
+ADDRESS_PROP = {"type": "string", "description": "Tham số riêng của nhóm: địa chỉ mới có cấu trúc cho update_address; lưu và đọc lại qua lớp tool của đội."}
 
 FUNCS = {"order.update_line": order_update_line, "order.cancel": order_cancel}
 SCHEMAS = {

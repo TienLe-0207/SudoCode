@@ -553,7 +553,8 @@ class Engine:
         em = self.emitted[n0:]
         # row của CallSession.turn() không có trường "turn" (run_eval tự gắn khi ghi trace) → lấy số lượt từ message đã phát
         turn_no = em[-1].get("turn") if em else self.sess.turn_no
-        row["ui"] = {"event_id": event_id, "emitted_text": em[-1].get("text") if em else None, "n_emit": len(em),
+        row["ui"] = {"event_id": event_id, "emitted_text": " ".join(m.get("text") or "" for m in em).strip() if em else None,
+                     "n_emit": len(em),
                      "session_id": self.calls[-1]["session_id"], "call": self.calls[-1]["call"], "turn": turn_no,
                      "msg_id": f"{self.calls[-1]['session_id']}:{turn_no}",
                      "package_hash": self.package.get("approved_hash"), "profile": PROFILE_INFO["profile"],

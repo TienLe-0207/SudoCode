@@ -35,10 +35,36 @@ def _sig(v, excl):
     return (int(v.get("price_delta_vnd") or 0), _norm(v.get("size")) in excl)
 
 
-def known_values(s, text):
-    """Giá trị thuộc tính khách đã nêu: slot của bộ hiểu trong lượt (ưu tiên) rồi known của cuộc gọi."""
+def _plain(v):
+    """Chữ thường, bỏ dấu tiếng Việt (unicodedata, không regex) — để so span khách với mã thuộc tính catalog (den, trang, 39)."""
+    import unicodedata
+    t = unicodedata.normalize("NFD", str(v)).replace("đ", "d").replace("Đ", "D")
+    return "".join(ch for ch in t if unicodedata.category(ch) != "Mn").lower()
+
+
+def _asked_value(s, f, p):
+    """Thuộc tính khách đang HỎI trong lượt (asked_attrs của bộ hiểu — không là lựa chọn, không vào bộ nhớ): giá trị biến thể của CHÍNH
+    mẫu p có đúng một từ khớp trong span. Chỉ phục vụ tra cứu chỉ-đọc (tồn kho / báo giá)."""
+    opts = {_plain(x.get(f)): x.get(f) for x in (p or {}).get("variants") or [] if x.get(f) is not None}
+    for a in (getattr(s, "u_turn", None) or {}).get("asked_attrs") or []:
+        if a.get("slot") == f:
+            words = set(_plain(a.get("span") or "").replace(",", " ").replace("?", " ").split())
+            hit = [v for k, v in opts.items() if k in words]
+            if len(hit) == 1:
+                return hit[0]
+    return None
+
+
+def known_values(s, text, p=None):
+    """Giá trị thuộc tính khách đã nêu: slot của bộ hiểu trong lượt (ưu tiên), known của cuộc gọi, rồi (có p) thuộc tính khách đang hỏi
+    trong lượt — chỉ cho tra cứu."""
     said = (getattr(s, "u_turn", None) or {}).get("slots") or {}
-    return {f: (said.get(f) if said.get(f) is not None else (s.known or {}).get(f)) for f in FIELDS}
+    out = {f: (said.get(f) if said.get(f) is not None else (s.known or {}).get(f)) for f in FIELDS}
+    if p is not None:
+        for f in FIELDS:
+            if out[f] is None:
+                out[f] = _asked_value(s, f, p)
+    return out
 
 
 def analyze(s, sku, text):
@@ -56,7 +82,7 @@ def analyze(s, sku, text):
         return {"state": "resolved", "sku": r}
     vs = p["variants"]
     excl = _promos_excluding(p, getattr(s, "today", None))
-    known = known_values(s, text)
+    known = known_values(s, text, p)
     rel = [x for x in vs if all(known[f] is None or _norm(x.get(f)) == _norm(known[f]) for f in FIELDS)]
     base = {"target": p["sku"], "name": product_name(p["sku"]), "known": {f: known[f] for f in FIELDS if known[f] is not None}}
     if not rel:

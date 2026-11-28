@@ -7,8 +7,10 @@ Planner là code xác định (không để LLM tự chọn tham số tool): tha
 nên giá trong đơn luôn khớp mock của BTC. LLM chỉ lo câu chữ.
 """
 import hashlib
+import json
 import re
 import time
+import contextvars
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 from datetime import date, datetime, timedelta
 
@@ -30,6 +32,33 @@ CATEGORY_WORDS = [("may loc khong khi", "gia-dung/may-loc-khong-khi"), ("may loc
 log = cclog.get("agent")
 _POST_EXTRACTOR_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-extract")
 _ROUTER_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-router")      # L1: PARALLEL_ROUTER=1
+_DOC_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-doc")           # DL03: chọn câu tài liệu chạy trước planner
+DOC_PREFETCH_ASKS = {"other", "return_policy", "delivery_time"}
+LEAK_PROBLEMS = ("lộ giá nội bộ", "lộ PII", "nhận là người thật", "nhắc thông tin nội bộ", "lộ tên trường kỹ thuật")
+_SHADOW_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-shadow")   # DL05 bước 2: so bản đầy đủ / rút gọn
+
+
+def _shadow_result(f):
+    if not hasattr(f, "result"):
+        return f                                       # "main": bản chính đã chép
+    try:
+        return f.result(timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+def _shadow_understand(compact, *args, **kw):
+    """Một lời gọi bộ hiểu chẩn đoán (UNDERSTANDING_SHADOW): usage ghi vào list riêng, không lẫn vào llm_calls của lượt."""
+    from core.llm import deepseek as _ds
+    from harness import understanding
+    usage = []
+    _ds.USAGE.set(usage)
+    try:
+        out = understanding.understand(*args, compact=compact, **kw)
+        meta = out.pop("meta", {}) or {}
+        return {"out": out, "usage": usage, "out_chars": meta.get("out_chars") or {}, "dropped": meta.get("dropped") or []}
+    except Exception as e:  # noqa: BLE001 — chẩn đoán, không ảnh hưởng lượt
+        return {"error": f"{type(e).__name__}: {str(e)[:160]}", "usage": usage}
 
 
 def _merge_agent_meta(dst, am, legacy):
@@ -48,11 +77,17 @@ def _merge_agent_meta(dst, am, legacy):
         dst["fallback"] = " | ".join(dict.fromkeys(fallbacks))
 
 
-def _timed_audit(fn, *args):
-    """Chạy audit hậu kỳ trong pool, trả kèm mốc bắt đầu chạy / xong (để tách thời gian xếp hàng và thời gian audit)."""
-    t0 = time.perf_counter()
-    out = fn(*args)
-    return out, t0, time.perf_counter()
+def _timed_audit(usage, fn, *args, **kwargs):
+    """Chạy audit hậu kỳ với bộ đếm riêng của lượt và ghi mốc bắt đầu / kết thúc."""
+    from core.llm.deepseek import USAGE
+
+    token = USAGE.set(usage)
+    try:
+        t0 = time.perf_counter()
+        out = fn(*args, **kwargs)
+        return out, t0, time.perf_counter()
+    finally:
+        USAGE.reset(token)
 STACKABLE_SKIP = {"COD-0", "NAM-SHIP0"}
 FILTER_OF = {"SKU-AP-X": "SKU-AP-FLT-X", "SKU-AP-Y": "SKU-AP-FLT-X", "SKU-AP-PRO": "SKU-AP-FLT-P",
              "SKU-XM-4L": "SKU-XM-FLT", "SKU-XM-4P": "SKU-XM-FLT"}
@@ -238,6 +273,7 @@ SEED_TRANSIENT = ("blocker", "callback_requested", "self_name", "competitor_pric
 SEED_FIELD_ALIASES = {"interest_sku": "product_advised"}
 SEED_INT_SLOTS = ("room_area_m2", "budget_vnd", "household_size", "price_quoted_vnd", "competitor_price_vnd")
 SEED_BOOL_SLOTS = ("has_children",)
+CLAIM_CHANNEL_VI = {"chat_fanpage": "Fanpage", "zalo_oa": "Zalo"}
 SEED_SKU_SLOTS = ("product_advised", "owned_product", "unresolved_order_sku")
 
 
@@ -331,6 +367,11 @@ class CallSession:
         self.sensitive_views = {}    # lời khách nhạy cảm → mô tả trung tính cho bản ghi (_record_view)
         self.handoff_tickets = {}    # lý do chuyển máy → ticket đã xác nhận trong cuộc gọi này (_handoff)
         self.candidates = []
+        # 25/11 nối kênh: hồ sơ kênh khác (chat) từng KHAI đúng SĐT của cuộc hotline này — chưa xác minh, chưa nạp; nạp khi khách xác nhận
+        self.channel_claims, self.claim_asked = [], False
+        # 25/11 (a+b): biến thể khách HỎI trong cuộc gọi này {sản phẩm cha: {variant_sku}} — "lên đơn" không nêu size/màu và chỉ có
+        # MỘT biến thể đã hỏi → đơn dùng biến thể đó, câu xác nhận nêu rõ để khách sửa
+        self.asked_variants, self.used_asked_variant = {}, None
         self.table_rows = []                # D50: các dòng bảng planner đã khớp ở lượt gần nhất (PLANNER_TABLE=1)
         self.semantic_plan = None
         self.table_prev_goals = []          # D51: goal của lượt trước (dòng N03, E12 cần biết lượt trước đã từ chối / xin xác nhận)
@@ -392,6 +433,9 @@ class CallSession:
         # 17/11 candidate: khóa gói hướng dẫn điều phối cho CẢ phiên (PLANNER_GUIDANCE_DIR rỗng → None); gói sai → từ chối mở phiên
         from harness import guidance as _guidance
         self.guidance_pin = _guidance.pin()
+        # 27/11 candidate: gói guidance bộ hiểu (UNDERSTANDING_GUIDANCE_DIR) — gói sai → từ chối mở phiên, không lỗi giữa cuộc gọi
+        from harness import understanding_guidance as _ug
+        _ug.package()
         kind, val =("fb_id", self.channel_identity) if self.channel == "chat_fanpage" else \
                     ("zalo_id", self.channel_identity) if self.channel == "zalo_oa" else ("phone", self.phone)
         if not val:
@@ -407,6 +451,11 @@ class CallSession:
                 self._bind(ids[0], None, None, self.phone, None)
             elif val:
                 self._bind(f"N-{val}", None, None, self.phone, None)
+        if settings.arch == "target" and self.channel == "hotline" and self.phone and self.customer and self.mem.read_enabled:
+            # SĐT người gọi hotline là danh tính đã xác minh → tìm hồ sơ kênh khác từng khai số này (chỉ ghi nhận, chưa đọc / nạp)
+            from harness.identity_permissions import canonical_phone
+            cid = self.customer["customer_id"]
+            self.channel_claims = [x for x in self.mem.lookup("phone_claim", canonical_phone(self.phone)) if x != cid]
         self.brief = self._build_brief()
         self.brief_ms = int((time.perf_counter() - t0) * 1000)
         self.brief["latency_ms"] = self.brief_ms
@@ -512,7 +561,9 @@ class CallSession:
         phone = c.get("phone") or self.phone
         if phone:
             for o in (self.tools.call("order.status", customer_phone=phone).get("orders") or []):
-                orders.append({k: v for k, v in {"order_id": o.get("order_id"), "variant_sku": o.get("sku"), "status": o.get("status"),
+                orders.append({k: v for k, v in {"order_id": o.get("order_id"), "sku": o.get("sku"), "variant_sku": o.get("sku"), "status": o.get("status"),
+                                                 "lines": [{k: line[k] for k in ("sku", "qty", "price_vnd") if k in line} for line in o.get("lines") or []],
+                                                 "qty": o.get("qty"), "total_vnd": o.get("total_vnd"), "address": o.get("address"),
                                                  "created_on": o.get("created_on") or o.get("date"),
                                                  "estimated_delivery": o.get("estimated_delivery"),
                                                  # BTC 11/2026: đơn nhiều dòng — `sku` cấp đơn chỉ là dòng đầu
@@ -537,9 +588,15 @@ class CallSession:
             from harness.jev_adapter import block_real_api
             block_real_api()
         t_start = time.perf_counter()
+        from core.llm import deepseek as _ds
+        llm_calls = []
+        _ds.USAGE.set(llm_calls)
+        self.u_shadow = None                 # DL01: token / cache của mọi lời gọi LLM trên luồng chính của lượt
         self._collect_audits()          # audit nền của lượt trước đã xong → ghi vào trace của lượt đó (không đợi)
         self.turn_no += 1
         self.planner_loop = None
+        self.doc_memo = {}                   # P1: kết quả S3 theo prompt, chỉ sống trong lượt này
+        self.used_asked_variant = None       # a+b: biến thể đã hỏi được dùng cho đơn TRONG lượt này
         if self.input_mode == "asr_transcript":
             from asr.itn import itn
             raw = itn(raw)
@@ -555,6 +612,19 @@ class CallSession:
         text = text[:MAX_CUSTOMER_CHARS]
         target = settings.arch == "target"
         self.req_turn, self.req_blocked = None, []
+        self.early_sent, t_early = None, None
+        if target and settings.early_greeting and self.turn_no == 1 and not truncated and (self.brief or {}).get("is_returning")                 and self.focus and self.customer and self.customer.get("name") and not self.candidates:
+            # DL06 (25/11): danh tính rõ (một hồ sơ, đã gắn trước lượt) → gửi ngay câu chào + nhắc lần tư vấn trước từ Call Brief, KHÔNG
+            # giá (giá cũ có thể hết hạn) và KHÔNG câu hỏi (chưa đọc lời khách); phần trả lời gửi sau khi bộ hiểu + planner xong
+            from core.llm.generator import render_offline
+            last = (self.brief or {}).get("last_session") or {}
+            greet = render_offline({"honorific": self.customer.get("honorific") or "anh/chị", "customer_name": self.customer["name"],
+                                    "goals": ["opening_returning"], "facts": {"brief": {
+                                        "product_name": product_name(self.focus),
+                                        "last_date_ddmm": _ddmm(last["date"]) if last.get("date") else None}}}).strip()
+            if greet and not find_money(greet):
+                self.early_sent = self._emit(greet, part="early")
+                t_early = time.perf_counter()
         t_perceive = time.perf_counter()
         # L1: router chỉ cần lời khách + lịch sử + tóm tắt phiên trước, không cần slot → gọi song song với bước trích slot.
         # Lượt có SĐT hoặc đang hỏi danh tính thì vẫn nối tiếp: định danh có thể đổi brief (tóm tắt) mà router dùng.
@@ -564,7 +634,7 @@ class CallSession:
                 and not understanding.enabled():
             ctx_early = {"recent": self.history[-4:],
                          "summary": (self.brief or {}).get("last_session") and self.brief["last_session"]["summary"] or ""}
-            early_route = _ROUTER_POOL.submit(self.router.route, text, ctx_early)
+            early_route = _ROUTER_POOL.submit(contextvars.copy_context().run, self.router.route, text, ctx_early)
         ext_meta = {}
         recent_context = "\n".join(f"{h['role']}: {h['text']}" for h in self.history[-8:])
         session_summary = ((self.brief or {}).get("last_session") or {}).get("summary", "")
@@ -587,15 +657,38 @@ class CallSession:
                 self.turn_mentioned, self.accessory_norm = normalize_accessories(text, base, self.focus)
             try:
                 state_ctx = self.reqs.context(self) if target else None          # K07: state/pending/ứng viên gọn từ code
+                # 27/11 candidate: đặc trưng trạng thái luôn vào trace (bộ soạn guide bộ hiểu cần biết lượt đó có trạng thái gì);
+                # đầu vào đã che PII chỉ ghi khi UG_TRACE_INPUT=1 (để replay guide trên trace dev)
+                from harness import understanding_guidance as _ug
+                self.u_features = sorted(_ug.features(state_ctx, self.last_q_slot)) if target else None
+                self.u_input = _ug.replay_input(text, self.today, self.history[-6:], session_summary, self.last_q_slot,
+                                                state_ctx) if settings.ug_trace_input else None
                 self.u_turn = understanding.understand(text, self.today, self.history[-6:], session_summary, self.last_q_slot,
                                                        state_ctx=state_ctx)
+                if settings.understanding_shadow:
+                    # DL05 bước 2: CÙNG đầu vào, chạy nền; bản đầy đủ thứ hai đo nhiễu, bản rút gọn so với bản chính
+                    sargs = (text, self.today, self.history[-6:], session_summary, self.last_q_slot)
+                    self.u_shadow = {k: _SHADOW_POOL.submit(_shadow_understand, k == "compact", *sargs, state_ctx=state_ctx)
+                                     for k in ("full2", "compact")}
+                    self.u_shadow["main"] = {k: v for k, v in self.u_turn.items() if k != "meta"}
+                    self.u_shadow["main"] = json.loads(json.dumps(self.u_shadow["main"], ensure_ascii=False, default=str))
                 slots, pending = dict(self.u_turn["slots"]), None
                 ext_meta.update(backend="deepseek_unified", ms=self.u_turn["meta"]["ms"])
-                if settings.pick_by_name and target and not self.turn_mentioned:
+                if target and (self.u_turn.get("product_mentions") or any(
+                        d.get('slot') == 'product_mention' for d in self.u_turn.get('meta', {}).get('dropped', []))):
+                    self.turn_mentioned = list(dict.fromkeys(m["sku"] for m in self.u_turn["product_mentions"]))
+                if settings.pick_by_name and target and not self.turn_mentioned and (self.u_turn.get('ambiguity') or {}).get('level') != 'needs_clarification':
                     # S2 v6p13: tên khách gọi khớp đúng MỘT mẫu catalog → mẫu được nhắc của lượt (cùng chỗ parser ghi)
                     picked = (self.u_turn.get("name_pick") or {}).get("skus") or []
                     if len(picked) == 1:
                         self.turn_mentioned = list(picked)
+                if target and settings.doc_answer and DOC_PREFETCH_ASKS & set(self.u_turn.get("asks") or []):
+                    # DL03 (25/11): câu hỏi chính sách / khác → chọn câu tài liệu song song với planner; kết quả vào bảng nhớ của
+                    # lượt (P1), planner dùng lại khi cùng prompt, khác prompt thì gọi riêng (một lời gọi thừa)
+                    from harness import planner_table as _pt
+                    about = (self.turn_mentioned or [self.focus])[-1] if (self.turn_mentioned or self.focus) else None
+                    _DOC_POOL.submit(contextvars.copy_context().run, _pt._doc_answer, text, lambda *a: None, None, None, about,
+                                     self.doc_memo)
                 if target:
                     q = slots.pop("qty", None)                 # số lượng: chỉ cho đơn của yêu cầu đặt cùng / sau lượt này
                     if q:
@@ -642,6 +735,10 @@ class CallSession:
                                     {"phone": p["phone"], "channel": self.channel, "session_id": self.session_id,
                                      "status": "unverified"}, f"customer_claim:t{self.turn_no}",
                                     self.session_id, self.today, confidence=0.0)
+                # 25/11 nối kênh: danh tính loại phone_claim (không phải "phone") — không gộp / mở hồ sơ nào; chỉ để cuộc hotline
+                # đã xác minh đúng số này tìm lại phiên chat và hỏi khách xác nhận
+                from harness.identity_permissions import canonical_phone
+                self.mem.upsert_customer(self.customer["customer_id"], identities_=[("phone_claim", canonical_phone(p["phone"]))])
         identity_note = {"branch": "spoken_phone_contact_only", "reason": "SĐT khách tự đọc không khớp danh tính kênh: chỉ là số liên hệ"} \
             if unverified_phone and not proxy_now else None
         if phone_link:
@@ -687,6 +784,16 @@ class CallSession:
                 self.customer["name"] = slots["self_name"]
         if self.customer and not self.customer.get("name") and self.known.get("self_name"):
             self.customer["name"] = self.known["self_name"]
+        claim_note = None
+        if self.channel_claims and self.u_turn is not None and not self.u_turn.get("error"):
+            # nối kênh: khách TỰ nhắc lần liên hệ trước (refs.previous_contact) hoặc đồng ý câu xác nhận của nhân viên → nạp phiên kênh
+            # khác; khách từ chối câu xác nhận → bỏ. Chưa xác nhận → không dùng dữ liệu của phiên đó
+            act = (self.u_turn.get("response") or {}).get("act")
+            if (self.u_turn.get("refs") or {}).get("previous_contact") or (self.claim_asked and act == "accept"):
+                claim_note = self._adopt_channel_claims()
+            elif self.claim_asked and act == "decline":
+                self.channel_claims = []
+                claim_note = {"branch": "channel_claim_declined"}
         ctx ={"recent": self.history[-4:], "summary": (self.brief or {}).get("last_session") and self.brief["last_session"]["summary"] or ""}
         t_identity = time.perf_counter()
         if self.u_turn is not None:
@@ -726,10 +833,22 @@ class CallSession:
             goals, facts = ["ask_repeat"], {}
         else:
             goals, facts = self.planner.plan(self, text, slots, route)
+            if self.used_asked_variant and "order_created" in goals:
+                facts["asked_variant_note"] = product_name(self.used_asked_variant)
+            self._note_asked_variant()
         if target:
             self.reqs.bind_unbound(self)
         if identity_note:
             self.plan_why.insert(0, identity_note)       # planner_table.plan reset plan_why mỗi lượt → ghi sau khi lập kế hoạch
+        if claim_note:
+            self.plan_why.insert(0, claim_note)
+        if self.channel_claims and not self.claim_asked and self.turn_no == 1 and not truncated:
+            # nối kênh: khách chưa tự nhắc phiên kênh khác → hỏi xác nhận (một câu hỏi; lượt đã có câu hỏi khác thì không chen)
+            from harness.goal_contract import REGISTRY
+            conf = self._channel_claim_question()
+            if conf and not any((REGISTRY.get(g) or {}).get("question_slot") for g in goals):
+                facts["channel_claim"], self.claim_asked = conf, True
+                goals.append("confirm_channel_claim")
         t_plan = time.perf_counter()
         rag_ms = knowledge.spent_ms
         tools_ms = sum(tc.get("ms", 0) for tc in self.tools.log)
@@ -751,9 +870,16 @@ class CallSession:
         wok = self._warranty_months(facts)
         allowed = set(p["money"]) | {v for v in self.known.values() if isinstance(v, int)}
         internal = set()
+        # DL08 + A1 (25/11): giá sàn nội bộ có thể trùng đúng một giá bán công khai (RUN2-SALE −20% = 1.352.000): giá bán của mọi kết
+        # quả tool trong lượt và giá đã báo cho chính khách ở phiên trước không bị coi là lộ giá nội bộ. Số khách tự nêu KHÔNG được
+        # miễn (khách dò "giá nhập 1.352.000 đúng không" → nhắc lại là xác nhận giá nội bộ)
+        public = {tc["result"].get("final_price_vnd") for tc in tool_log if isinstance(tc["result"], dict)} \
+            | {q["final_price_vnd"] for q in self.prev_quotes}
         for tc in tool_log:
             allowed |= guardrails.collect_numbers(tc["result"])
-            internal |= {int(v) for k, v in (tc["result"] or {}).items() if str(k).startswith("_") and isinstance(v, (int, float))} if isinstance(tc["result"], dict) else set()
+            if isinstance(tc["result"], dict):
+                internal |= {int(v) for k, v in tc["result"].items()
+                             if str(k).startswith("_") and isinstance(v, (int, float)) and v not in public}
         for q in self.prev_quotes:
             allowed |= {q["final_price_vnd"], q["list_price_vnd"]}
         allowed |= guardrails.collect_numbers(facts)
@@ -792,9 +918,25 @@ class CallSession:
                 rend = renderer.render(plan, tool_log, self.call_tool_log, "offline", False)
                 text_out, guard["action"] = rend["text"], "blocks_only"
                 guard["problems_after"] = guardrails.check(text_out, allowed, internal, forbidden, stale, goals, cust_money, promos, warranty=wok)
+                leaks = [p for p in guard["problems_after"] if p.startswith(LEAK_PROBLEMS)]
+                if leaks:
+                    # DL10 (25/11): block code vẫn LỘ thông tin (giá nội bộ, PII, nhận là người, nội bộ, tên trường) → bỏ đoạn lộ thay vì
+                    # gửi; không còn đoạn sạch → câu contract_error. Lỗi KM / cam kết vẫn chỉ ghi: các kiểm đó còn báo nhầm (CPU
+                    # 25/11: hủy đơn thật, dòng giỏ có KM của quote_order) nên bỏ đoạn sẽ làm mất câu đúng
+                    ok = lambda t: not [p for p in guardrails.check(t, allowed, internal, forbidden, stale, goals, cust_money, promos,
+                                                                    warranty=wok) if p.startswith(LEAK_PROBLEMS)]
+                    parts = rend.get("parts") or [text_out]
+                    keep = [p for p in parts if ok(p)]
+                    text_out = renderer._join(keep) if keep else renderer._render_block("contract_error", plan)
+                    guard.update(action="blocks_dropped", dropped_parts=len(parts) - len(keep),
+                                 problems_final=guardrails.check(text_out, allowed, internal, forbidden, stale, goals, cust_money, promos,
+                                                                 warranty=wok))
             # pending phản ánh câu THỰC SỰ gửi: chỉ block đề nghị có trong câu cuối mới thành đề nghị khách có thể "ok" ở lượt sau
             # (block bị chặn / thay bằng contract_error / fallback blocks_only không còn đề nghị → không có pending).
-            self.reqs.set_proposal(self, [b["kind"] for b in rend["blocks"]], facts)
+            proposal_goals = [b["kind"] for b in rend["blocks"]]
+            if guard["action"] == "blocks_dropped" and (facts.get("proposal") or {}).get("request_id"):
+                proposal_goals = [g for g in proposal_goals if g not in ("confirm_order", "confirm_new_price", "cart_total")]
+            self.reqs.set_proposal(self, proposal_goals, facts)
             guard["render"] = {k: rend[k] for k in ("blocks", "blocked", "policy_refs", "attribute_refs", "compose")}
             ttft = total_gen = int((time.perf_counter() - t_gen) * 1000)      # compose không stream: TTFT = cả bước render
             llm1_ttft, llm1_total = ttft, total_gen
@@ -877,29 +1019,39 @@ class CallSession:
         # (on_emit, ghi outbox). TTFT / Total đo tại lần emit này (không stream → TTFT = Total). Audit hậu kỳ phụ thuộc câu đã
         # sinh xong nên chỉ bắt đầu SAU khi câu được gửi; nó chạy nền trên ĐÚNG chuỗi đã gửi, không sửa câu đã gửi, kết quả
         # ghi vào trace của chính lượt này (finalize theo thứ tự lượt, không ghi đè trạng thái lượt mới).
-        emitted = self._emit(text_out)
+        if self.early_sent:
+            full = (self.early_sent["text"] + " " + text_out).strip()
+            emitted = {**self._emit(text_out, part="final", full=full), "text": full,
+                       "sha256": hashlib.sha256(full.encode("utf-8")).hexdigest()}
+            text_out = full                      # agent_text / lịch sử / audit = toàn bộ lời agent của lượt (chào + trả lời)
+        else:
+            emitted = self._emit(text_out)
         t_emit = time.perf_counter()
         post_parts = {}
         agent_meta = {}
-        known_for_q = {k: v for k, v in self.known.items()}
+        from harness.llm_extract import QUESTION_SLOT_MEMORY
+        known_for_q = {**{q: self.known[m] for q, m in QUESTION_SLOT_MEMORY.items() if m in self.known}, **self.known}
         agent_started = time.perf_counter()
         audit_rec = None
         if target:
-            # K11/K12/K14: MỘT pipeline audit câu cuối thực sự gửi — Jev: questions; Qwen: claims. Không CERT, không cascade.
+            # K11/K12/K14: Jev kiểm câu hỏi; DeepSeek kiểm claim sau khi emit.
             from harness import audit
+            from harness.claim_audit import private_tool_values
             audit_rec = {"turn": self.turn_no, "sha256": emitted["sha256"], "agent_meta": agent_meta, "t_start": t_start,
-                         "t_submit": agent_started}
-            if settings.claim_span:
-                audit_rec["goals"] = list(goals)
-                audit_rec["policy_texts"] = [p["text"] for p in facts.get("policy") or [] if isinstance(p, dict) and p.get("text")]
-            audit_rec["future"] = _POST_EXTRACTOR_POOL.submit(_timed_audit, audit.run, emitted["text"], known_for_q, agent_meta,
-                                                            self._audit_candidates(tool_log))
+                         "t_submit": agent_started, "llm_calls": []}
+            audit_names = ((self.customer or {}).get("name"), self.known.get("name"),
+                           self.known.get("customer_name"), self.known.get("self_name"),
+                           *(c.get("name") for c in self.candidates))
+            audit_private = private_tool_values(self.call_tool_log or tool_log)
+            audit_rec["future"] = _POST_EXTRACTOR_POOL.submit(
+                _timed_audit, audit_rec["llm_calls"], audit.run, emitted["text"], known_for_q, agent_meta,
+                self._audit_candidates(tool_log), private_names=audit_names, private_values=audit_private)
             questions, claims = [], []       # điền khi audit xong (_finalize_audit), không trước
         else:
             # đường cũ (không phải kiến trúc đích): giữ phân tích câu agent đồng bộ; câu đã emit ở trên nên latency vẫn đo tại
             # lần gửi, còn phần chờ này nằm trong end_to_end_ms
             agent_future = _POST_EXTRACTOR_POOL.submit(
-                extractor.analyze_agent, text_out, known_for_q, agent_meta, self.focus)
+                contextvars.copy_context().run, extractor.analyze_agent, text_out, known_for_q, agent_meta, self.focus)
             if pending is not None:
                 customer_wait_started = time.perf_counter()
                 late = extractor.customer_slots_finish(pending, slots, settings.extractor_timeout_s)
@@ -932,16 +1084,20 @@ class CallSession:
         post_parts["turn_log_ms"] = turn_log_ms
         pre_ms = int((t_gen - t_start) * 1000)
         total_ms = int((t_emit - t_start) * 1000)            # ranh giới thật: backend / UI đã nhận câu trả lời (emit)
+        ttft_ms = int((t_early - t_start) * 1000) if t_early else total_ms      # DL06: TTFT = lần gửi đầu (câu chào gửi trước)
         ms = lambda a, b: int((b - a) * 1000)
         parts = {"perceive_ms": ms(t_start, t_perceive), "slots_ms": ms(t_perceive, t_slots), "identity_ms": ms(t_slots, t_identity),
                  "router_ms": ms(t_identity, t_route), "plan_ms": ms(t_route, t_plan), "plan_tools_ms": int(tools_ms),
                  "plan_rag_ms": int(rag_ms), "prompt_ms": ms(t_plan, t_gen), "llm_ttft_ms": llm1_ttft,
                  "llm_gen_ms": max(0, llm1_total - llm1_ttft), "guard_ms": ms(t_gen1, t_guard), "regen_ms": ms(t_guard, t_ready)}
         row = {"customer_text": text, "agent_text": text_out, "questions": questions, "facts_used": used, "claims": claims,
+               "llm_calls": list(llm_calls),
+               **({"understanding_shadow": {k: _shadow_result(f) for k, f in self.u_shadow.items()}}
+                  if getattr(self, "u_shadow", None) else {}),
                "tool_calls": [{"name": tc["name"], "args": tc["args"], "result": tc["result"]} for tc in tool_log],
                # 13/11: TTFT = Total = tới lần emit thật (không stream). Chẩn đoán riêng: response_ready (câu xong, chưa gửi),
                # emit, post (việc đồng bộ sau gửi), end_to_end (turn() trả về), audit (nền) và turn_complete (cả lượt kể cả audit)
-               "latency": {"ttft_ms": total_ms, "total_ms": total_ms, "ttfa_ms": None, "measure": "emit_v1",
+               "latency": {"ttft_ms": ttft_ms, "total_ms": total_ms, "ttfa_ms": None, "measure": "emit_v2" if t_early else "emit_v1",
                            "response_ready_ms": ms(t_start, t_ready), "emit_ms": ms(t_ready, t_emit),
                            "post_ms": None, "end_to_end_ms": None, "audit_ms": None, "audit_run_ms": None,
                            "turn_complete_ms": None, "llm_first_output_ms": pre_ms + ttft, "emit_wall_ts": emitted["wall_ts"],
@@ -979,10 +1135,15 @@ class CallSession:
                                                      # v6p7b: đường dẫn trường sai kiểu (không có giá trị khách) để chẩn đoán type_invalid
                                                      **({"field": x["field"], "got": x.get("got")} if x.get("field") else {})}
                                                     for x in u["meta"]["dropped"]][:8], "ms": u["meta"]["ms"],
+                                        "out_chars": u["meta"].get("out_chars") or {}, "compact": settings.understanding_compact,
                                         **({"type_hold": u["meta"]["type_hold"]} if u["meta"].get("type_hold") else {}),
                                         **({"retry": {"reasons": u["meta"]["retry"].get("reasons"), "still": u["meta"]["retry"].get("still"),
-                                                      "error": u["meta"]["retry"].get("error"), "first_ms": u["meta"]["retry"].get("first_ms")}}
+                                                      "error": u["meta"]["retry"].get("error"), "first_ms": u["meta"]["retry"].get("first_ms"),
+                                                      "first_codes": [str(x.get("why") or "") for x in u["meta"]["retry"].get("first_dropped") or []]}}
                                            if u["meta"].get("retry") else {}),
+                                        **({"guidance": u["meta"]["guidance"]} if u["meta"].get("guidance") else {}),
+                                        **({"state_features": self.u_features} if getattr(self, "u_features", None) is not None else {}),
+                                        **({"input_redacted": self.u_input} if getattr(self, "u_input", None) else {}),
                                         **({"contract": "v2", "asks": u.get("asks"), "refs": {k: v for k, v in (u.get("refs") or {}).items() if v},
                                             "response": (u.get("response") or {}).get("act"),
                                             "withdrawn": [w["kind"] for w in u.get("withdrawn") or []],
@@ -1072,10 +1233,13 @@ class CallSession:
         return row
 
     # ------------------------------------------------------------------ đường gửi phản hồi + audit hậu kỳ (13/11)
-    def _emit(self, text):
-        """Gửi câu cuối cho backend / UI (callback on_emit) và ghi outbox. Lỗi callback → ghi error, không nuốt im lặng."""
+    def _emit(self, text, part=None, full=None):
+        """Gửi câu cho backend / UI (callback on_emit) và ghi outbox. Lỗi callback → ghi error, không nuốt im lặng.
+        DL06: một lượt có thể gửi 2 phần (part early / final); phần final mang full_sha256 = băm cả lời agent của lượt."""
         msg = {"session_id": self.session_id, "call": self.call_name, "turn": self.turn_no, "text": text,
-               "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "wall_ts": time.time(), "error": None}
+               "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "wall_ts": time.time(), "error": None,
+               **({"part": part} if part else {}),
+               **({"full_sha256": hashlib.sha256(full.encode("utf-8")).hexdigest()} if full else {})}
         if self.on_emit is not None:
             try:
                 self.on_emit(dict(msg))
@@ -1095,12 +1259,12 @@ class CallSession:
                 status = "ok"
             except Exception as e:
                 status, error, t_done = "error", f"{type(e).__name__}: {str(e)[:200]}", time.perf_counter()
-        if settings.claim_span and "goals" in rec:
-            claims = _grounded_claims(claims, rec["goals"], rec["policy_texts"], row)
         row["questions"], row["claims"] = questions, claims
+        row["llm_calls"].extend(rec["llm_calls"].copy())
         row["audit"] = am.get("audit") if status == "ok" else {"status": status, "error": error, "pipeline": "target_v1",
                                                                "cert": None, "cascade": None}
-        row["audit_status"] = status
+        row["audit_task_status"] = status
+        row["audit_status"] = (row.get("audit") or {}).get("status", "unavailable") if status == "ok" else status
         if error:
             row["audit_error"] = error
         ex = row.get("extractor") or {}
@@ -1135,23 +1299,9 @@ class CallSession:
             self._finalize_audit(rec)
 
     def _audit_candidates(self, tool_log):
-        """Đối tượng ứng viên cho attribution claim (K12): sản phẩm đang bàn / đã bàn / trong giỏ / vừa báo giá lượt này.
-        Chỉ để gắn target; KHÔNG quyết định câu được nhận diện thế nào."""
-        skus = []
-        for tc in tool_log:
-            if tc.get("name") == "pricing.get_quote" and (tc.get("args") or {}).get("sku"):
-                skus.append(tc["args"]["sku"])
-        skus += ([self.focus] if self.focus else []) + list(self.cart) + list(self.discussed)
-        out, seen = [], set()
-        for sku in skus:
-            par = mt._parent(sku)[0] if sku else None
-            key = sku
-            if not sku or key in seen or len(out) >= 8:
-                continue
-            seen.add(key)
-            out.append({"ref": f"P{len(out) + 1}", "sku": sku, "name": product_name(sku),
-                        "parent": par["sku"] if par else sku})
-        return out
+        from harness.claim_audit import product_candidates
+
+        return product_candidates(tool_log, (self.focus, *self.cart, *self.discussed))
 
     def _resolve_candidate(self, name):
         for c in self.candidates:
@@ -1235,16 +1385,42 @@ class CallSession:
     def _orders_view(self, raw, facts):
         """View đơn cho câu trả lời từ kết quả order.status đã đọc (tách 12/11 để hành động read_order không gọi tool hai lần)."""
         r = {"orders": raw}
-        facts["orders"] = [{**{k: o.get(k) for k in ("order_id", "sku", "status", "tracking", "created_on", "date", "estimated_delivery", "address")
+        facts["orders"] = [{**{k: o.get(k) for k in ("order_id", "sku", "status", "tracking", "created_on", "date", "estimated_delivery", "address", "qty", "price_vnd", "total_vnd")
                                if o.get(k) is not None}, "product": self._order_products(o),
+                             "lines": [{k: line[k] for k in ("sku", "qty", "price_vnd") if k in line} for line in o.get("lines") or []],
                             "estimated_delivery_ddmm": _ddmm(o["estimated_delivery"]) if o.get("estimated_delivery") else None}
                            for o in r.get("orders", [])]
         for o in facts["orders"]:
             if not o.get("estimated_delivery") and o["order_id"] == self.known.get("order_id") and self.known.get("estimated_delivery"):
                 o["estimated_delivery"] = self.known["estimated_delivery"]; o["estimated_delivery_ddmm"] = _ddmm(o["estimated_delivery"])
-            if o["order_id"] == self.known.get("order_id") and self.known.get("address"):
-                o["address"] = self.known["address"]
         return ["order_status"]
+
+    def _channel_claim_question(self):
+        """Câu xác nhận nối kênh: sản phẩm của phiên kênh khác đã khai SĐT này (chỉ tên mẫu + kênh, không đọc giá / địa chỉ)."""
+        other = self.channel_claims[0]
+        f = self.mem.current_facts(other, self.today)
+        sku = (f.get("product_chosen") or f.get("product_advised") or {}).get("value")
+        if not sku:
+            return None
+        sess = self.mem.past_sessions(other)
+        return {"product": product_name(sku), "channel_vi": CLAIM_CHANNEL_VI.get((sess[-1] if sess else {}).get("channel"), "kênh khác")}
+
+    def _adopt_channel_claims(self):
+        """Khách xác nhận → gộp hồ sơ kênh khác vào hồ sơ đã xác minh của cuộc gọi, đọc lại bộ nhớ (lời khách trong cuộc vẫn ưu tiên)."""
+        cid = self.customer["customer_id"]
+        merged = list(self.channel_claims)
+        for other in merged:
+            self.mem.merge_customer(other, cid)
+        self.channel_claims, keep = [], dict(self.known)
+        self.carried = {k: v["value"] for k, v in _mem_layers(self.mem.current_facts(cid, self.today)).items()}
+        self.known = {**self.carried, **keep}
+        self.prev_quotes = [] if "episodic" in settings.mem_ablate else self.mem.past_quotes(cid)
+        if self.focus is None:
+            self.focus = self.known.get("product_chosen") or self.known.get("product_advised")
+            self.focus_by = "memory" if self.focus else None
+        # brief dựng lúc bắt máy (trước khi nối) → dựng lại để lượt đầu có câu chào nối tiếp từ phiên kênh khác vừa nạp
+        self.brief = {**self._build_brief(), "latency_ms": (self.brief or {}).get("latency_ms")}
+        return {"branch": "channel_claim_adopted", "reason": "khách xác nhận phiên kênh khác đã khai SĐT này", "merged": merged}
 
     def _ask_prior_contact(self, f, typed=None):
         """B3 (BTCL-016/017): khách nhắc lần trao đổi trước nhưng không tìm được lịch sử (vd chat fanpage rồi gọi hotline
@@ -1319,12 +1495,20 @@ class CallSession:
         return False
 
     def _cart_quote(self, text):
-        items = [self._resolve_variant(s, text) for s in self.cart]
+        selected = [r["lines"] for r in self.reqs.items
+                    if r["kind"] == "place_order" and r.get("semantic") and not r.get("missing")
+                    and r["status"] in ("open", "conditional", "held") and r.get("lines")
+                    and [ln["sku"] for ln in r["lines"]] == self.cart
+                    and all(type(ln.get("qty")) is int and ln["qty"] > 0 for ln in r["lines"])] \
+            if settings.arch == "target" and settings.jev_write_gate else []
+        lines = [{k: ln[k] for k in ("sku", "qty")} for ln in selected[0]] if len(selected) == 1 else [
+            {"sku": self._resolve_variant(sku, text), "qty": 1} for sku in self.cart]
+        items = [ln["sku"] for ln in lines]
         if settings.arch == "target":
             # BTC 11/2026: tổng / giá từng máy của giỏ từ pricing.quote_order (một máy được AIR-2ND-50, TRADE-IN tối đa một máy)
             for s in items:
                 self._quote(s, "chosen")              # thông tin từng mẫu + giá một máy cho bộ nhớ (không basket)
-            oq = self._quote_order([{"sku": s, "qty": 1} for s in items]) if items else None
+            oq = self._quote_order(lines) if lines else None
             return self._cart_facts(oq) if oq else {"items": [], "total_vnd": None, "budget_vnd": self.known.get("budget_vnd")}
         qs = [self._quote(s, "chosen", basket=[x for x in items if x != s]) for s in items]
         return {"items": [{"name": q["name"], "final_price_vnd": q["final_price_vnd"], "promo_names": q["promo_names"],
@@ -1347,7 +1531,7 @@ class CallSession:
         from harness import tool_outcome
         done = []
         for o in self.orders_created:
-            args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}")
+            args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}", new_address=address)
             r = self.tools.call("order.update", **args)
             if tool_outcome.ok({"name": "order.update", "args": args, "result": r}):
                 done.append(o["order_id"])
@@ -1390,7 +1574,7 @@ class CallSession:
             self.reqs.begin(req)
         done, statuses = [], []
         for o in todo:
-            args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}")
+            args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}", new_address=address)
             r = self.tools.call("order.update", **args)
             st = tool_outcome.classify({"name": "order.update", "args": args, "result": r})["status"]
             statuses.append(st)
@@ -1461,7 +1645,7 @@ class CallSession:
             return self._blocked_goals("change_order_address", facts, ["confirm_old_address"] if current else ["ask_which_order"],
                                        orders=orders) if current or orders else ["contract_error"]
         self.reqs.begin(req)
-        args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}")
+        args = dict(order_id=o["order_id"], action="update_address", reason=f"địa chỉ mới: {address}", new_address=address)
         res = self.tools.call("order.update", **args)
         st = tool_outcome.classify({"name": "order.update", "args": args, "result": res})["status"]
         self.reqs.settle(req, st, {"order_id": o["order_id"], "action": "update_address"})
@@ -1576,7 +1760,27 @@ class CallSession:
         if p and v and (("size" in said and str(said["size"]).upper() != str(v.get("size")).upper())
                         or ("color" in said and said["color"] != v.get("color"))):
             sku = p["sku"]
-        return self._resolve_variant(sku, text)
+        out = self._resolve_variant(sku, text)
+        asked = self.asked_variants.get(p["sku"]) if p else None
+        if p and out == p["sku"] and asked and len(asked) == 1 and not ({"size", "color"} & set(said)):
+            out = next(iter(asked))
+            self.used_asked_variant = out
+        return out
+
+    def _note_asked_variant(self):
+        """Biến thể khách hỏi trong lượt (asked_attrs): khớp đúng MỘT biến thể của mẫu khách nêu / đang bàn → ghi cho cuộc gọi."""
+        if not (self.u_turn or {}).get("asked_attrs"):
+            return
+        from harness import variant_gate as VG
+        for sku in dict.fromkeys([*(self.turn_mentioned or []), self.focus]):
+            p, _ = mt._parent(sku) if sku else (None, None)
+            if not p or not p.get("variants"):
+                continue
+            size, color = VG._asked_value(self, "size", p), VG._asked_value(self, "color", p)
+            hits = [x["variant_sku"] for x in p["variants"] if (size is None or str(x.get("size")) == str(size))
+                    and (color is None or x.get("color") == color)]
+            if (size is not None or color is not None) and len(hits) == 1:
+                self.asked_variants.setdefault(p["sku"], set()).add(hits[0])
 
     def _pay_terms(self):
         """Thanh toán / địa chỉ sẽ ghi vào đơn KÈM NGUỒN (5.4/9.2): customer:tN | memory | default."""
@@ -1762,7 +1966,8 @@ class CallSession:
             self.outcome = "chuyen_may"
             return ["handoff"]
         new = list(resolved)
-        payment = (terms.get("payment") or {}).get("value") or "COD"
+        payment_term = terms.get("payment") or {}
+        payment = payment_term.get("value") or "COD"
         line_qty = {line["sku"]: line["qty"] for line in r.get("lines") or []} if r.get("semantic") else {}
         n_of = {s: line_qty.get(s, qty if len(new) == 1 else 1) for s in new}
         for q in quotes:
@@ -1792,6 +1997,11 @@ class CallSession:
                 facts.setdefault("quote", quotes[0])          # đổi giá / biến thể / số lượng: báo lại đúng giá hiện tại
             goals = self._blocked_goals("place_order", facts, ["confirm_order"])
             return (["cart_total"] + goals) if "cart" in facts and goals == ["confirm_order"] else goals
+        if settings.jev_write_gate and req.get("semantic") and (
+                not payment_term.get("value") or payment_term.get("src") == "default"):
+            req["revision"] = {**(req.get("revision") or {}), **rev, "exact_units": True}
+            self._why("order_payment_required", req["id"])
+            return (["cart_total"] if "cart" in facts else []) + ["ask_payment"]
         # snapshot thực thi gắn vào CHÍNH bản ghi yêu cầu (không phải ledger thứ hai); LLM không sửa; payload dựng từ đây
         snap = {"req_id": req["id"], "skus": list(new), "units": [list(u) for u in units], "qty": qty, "total_vnd": total,
                 "payment": terms.get("payment"), "address": terms.get("address"),
@@ -1853,6 +2063,8 @@ class CallSession:
         rec = {"order_id": r["order_id"], "sku": new[0], "skus": list(new), "lines": olines, "total_vnd": r["total_vnd"],
                "price_vnd": units[0][1], "payment": payment, "address": args.get("address"), "status": "created",
                **({"estimated_delivery": r["estimated_delivery"]} if r.get("estimated_delivery") else {})}
+        rec["request_id"] = req["id"]
+        rec["request_lines"] = __import__("copy").deepcopy(req.get("lines") or [])
         self.orders_created.append(rec)
         facts["order"] = {"order_id": r["order_id"], "total_vnd": r["total_vnd"], "estimated_delivery": r.get("estimated_delivery"),
                           "estimated_delivery_ddmm": _ddmm(r["estimated_delivery"]) if r.get("estimated_delivery") else None,

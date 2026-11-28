@@ -73,6 +73,7 @@ def _tools():
 
     def reset():
         mt._ORDERS.clear(); mt._CALLBACKS.clear(); mt._TICKETS.clear(); mt._ONCE_USED.clear()
+        getattr(mt, '_ADDRESS_UPDATES', {}).clear()
         return {"ok": True}
     if os.environ.get("ORDER_EXT_TOOLS", "0") == "1":
         # v6p8 (23/11): tool riêng của nhóm sửa dòng / hủy đơn (harness/order_ext.py) — chỉ đăng ký khi bật cờ
@@ -86,6 +87,12 @@ def _tools():
         _, desc, sch = out["order.update"]
         sch = {**sch, "properties": {**sch["properties"], "line_sku": order_ext.LINE_SKU_PROP}}
         out["order.update"] = (lambda **a: order_ext.order_update(mt, **a), desc + " line_sku: tham số riêng tùy chọn của nhóm.", sch)
+    from harness import order_ext
+    _, desc, sch = out['order.update']
+    sch = {**sch, 'properties': {**sch['properties'], 'new_address': order_ext.ADDRESS_PROP}}
+    out['order.update'] = (lambda **a: order_ext.order_update(mt, **a), desc, sch)
+    _, desc, sch = out['order.status']
+    out['order.status'] = (lambda **a: order_ext.order_status(mt, **a), desc, sch)
     out["world.reset"] = (reset, "Nội bộ harness: xóa đơn/lịch/ticket/KM đã dùng của lần chạy trước (không phải tool cho khách).",
                           {"type": "object", "properties": {}, "additionalProperties": False})
     return out

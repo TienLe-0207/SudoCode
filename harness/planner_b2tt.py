@@ -23,6 +23,7 @@ b2tt-2 (18/11, docs/DE-XUAT/QUYET-DINH-KIEN-TRUC-SAU-UI5.md bước 1; điều t
 import time
 
 from core.config import settings
+from core.llm.deepseek import system_one_jev, usage_stage
 from core.pii import Redactor
 
 CONSULT_ASKS = {"price", "promo", "stock", "recommend", "compare"}
@@ -61,6 +62,7 @@ def _cat_of_sku(sku):
     return p["category"] if p else None
 
 
+@usage_stage("plan")
 def _choice(instr, state, opts):
     """MỘT Choice của Jev trên danh mục đóng (cùng cơ chế planner_b2.jev_decide). → {"pick","confidence","backend","ms"}."""
     t0 = time.perf_counter()
@@ -73,7 +75,7 @@ def _choice(instr, state, opts):
         return {"pick": d.get("pick"), "confidence": None, "backend": "qwen_simulated_jev", "ms": int((time.perf_counter() - t0) * 1000)}
     from typesafe_sdk import Choice
     from harness.question_classifiers.jev_slots import _client
-    r = _client().system_one(state=state, questions={"pick": Choice(instructions=instr, criteria=shown)}, model=settings.jev_model)
+    r = system_one_jev(_client(), state=state, questions={"pick": Choice(instructions=instr, criteria=shown)}, model=settings.jev_model)
     ch = r.choices["pick"]
     return {"pick": ch.choice, "confidence": float(ch.confidence), "backend": f"jev:{settings.jev_model}",
             "ms": int((time.perf_counter() - t0) * 1000)}

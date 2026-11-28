@@ -96,7 +96,7 @@ def _run_scenario(scen, config, run_id, router_backend, gen_backend):
             out = {"run_id": run_id, "config": config, "scenario_id": sid, "call": call, "turn": i, **row}
             # backend nhận đúng câu đã emit (callback thật), audit chạy trên đúng chuỗi đó
             out["emit_check"] = {"received": recv is not None,
-                                 "sha_match": bool(recv) and recv["sha256"] == (row.get("emitted") or {}).get("sha256")}
+                                 "sha_match": bool(recv) and (recv.get("full_sha256") or recv["sha256"]) == (row.get("emitted") or {}).get("sha256")}
             rows.append(out)
         call_rows.clear()
 

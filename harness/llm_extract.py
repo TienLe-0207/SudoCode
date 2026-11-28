@@ -16,12 +16,14 @@ Gộp theo chế độ:
             claims = hợp của luật và LLM, khử trùng theo (field, value, câu) — không bỏ claim nào luật đã bắt.
 Dùng DeepSeek (API ngoài) thì SĐT/địa chỉ được che trước khi gửi và ghép lại trong `span` sau khi nhận.
 """
+import contextvars
 import json
 import re
 import time
 
 from core import log as cclog
 from core.config import settings
+from core.llm.deepseek import usage_stage
 from harness.textnorm import PHONE_RX, find_money, fold, parse_relative_datetime
 
 log = cclog.get("extract")
@@ -78,8 +80,13 @@ QUESTION_SLOTS = {
     "phone": "số điện thoại", "blocker": "đã trao đổi với người nhà / còn băn khoăn gì", "callback_time": "giờ hẹn gọi lại",
     "product_advised": "khách quan tâm sản phẩm / mẫu nào", "order_id": "mã đơn", "confirm_order": "có lên đơn / đặt hàng không",
     "baby_age": "bé mấy tháng / mấy tuổi", "household_size": "nhà mấy người", "owned_product": "đang dùng / đã có sản phẩm nào",
+    "competitor_price_vnd": "giá khách thấy ở nơi bán khác (vd 'bên kia báo anh bao nhiêu ạ', 'trên Shopee giá bao nhiêu ạ')",
+    "price_quoted_vnd": "giá shop đã báo cho khách lần trước (vd 'hôm trước em báo chị giá bao nhiêu nhỉ')",
     "other": "câu hỏi khác (vd 'em giúp gì thêm được không ạ')",
 }
+# E1/S2 (25/11): slot câu hỏi ↔ tên slot bộ nhớ lưu giá trị đó (bộ hiểu ghi self_name / callback_requested), để audit thấy giá trị
+# đã biết dưới đúng tên slot của câu hỏi
+QUESTION_SLOT_MEMORY = {"customer_name": "self_name", "callback_time": "callback_requested"}
 CUSTOMER_SCHEMA = {"type": "object", "required": ["slots"], "additionalProperties": False, "properties": {"slots": {
     "type": "array", "items": {"type": "object", "required": ["slot", "span"], "additionalProperties": False, "properties": {
         "slot": {"type": "string", "enum": list(CUSTOMER_SLOTS)}, "span": {"type": "string"},
@@ -90,6 +97,7 @@ def _defs(d):
     return "\n".join(f"- {k}: {v}" for k, v in d.items())
 
 
+@usage_stage("extract")
 def _call(prompt, schema, texts, meta):
     from core.llm.deepseek import LLM
     from core.pii import Redactor
@@ -284,7 +292,7 @@ def submit_customer_slots(text, today, rules, meta, context=None):
         from concurrent.futures import ThreadPoolExecutor
         _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="extract")
     own = {}
-    fut = _pool.submit(customer_slots, text, today, rules, "hybrid", own, context)
+    fut = _pool.submit(contextvars.copy_context().run, customer_slots, text, today, rules, "hybrid", own, context)
     return {"future": fut, "meta": own, "outer": meta}
 
 

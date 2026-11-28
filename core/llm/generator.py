@@ -7,6 +7,7 @@
 LLM lỗi (timeout, mất mạng, server vLLM chết) thì `turn()` dùng câu mẫu của goal thay vì dừng kịch bản (xem harness/agent.py).
 generate() trả (text, ttft_ms, total_ms, usage).
 """
+import contextvars
 import json
 import time
 
@@ -109,7 +110,8 @@ class Generator:
 
         t0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=n, thread_name_prefix="gen") as pool:
-            candidates = list(pool.map(run, temps))
+            futures = [pool.submit(contextvars.copy_context().run, run, t) for t in temps]
+            candidates = [f.result() for f in futures]
         elapsed = int((time.perf_counter() - t0) * 1000)
         for candidate in candidates:
             candidate["parallel_total"] = elapsed
@@ -336,6 +338,7 @@ def render_offline(plan):
     h = plan.get("honorific") or "anh/chị"
     F = plan.get("facts", {})
     out = []
+    silent_ok = False               # DL06: khối mở đầu đã gửi trước hết, không còn gì để nói → câu rỗng, không "Dạ vâng ạ."
     for g in plan.get("goals", []):
         q = F.get("quote") or {}
         if g == "contract_error":
@@ -345,6 +348,14 @@ def render_offline(plan):
         elif g == "opening_returning":
             b = F.get("brief", {})
             pa = b.get("product_name")
+            if b.get("early_sent"):
+                # DL06: câu chào + lần tư vấn đã gửi trước; ở đây chỉ còn giá đã báo và câu hỏi rào cản (không chào lại)
+                s = f"Dạ lúc đó em báo giá {_vnd(b['price_quoted_vnd'])} ạ." if b.get("price_quoted_vnd") else ""
+                if b.get("blocker"): s += f" {h.capitalize()} đã trao đổi với người nhà chưa ạ?"
+                if s.strip():
+                    out.append(s.strip())
+                silent_ok = True
+                continue
             s = f"Dạ em chào {h} {plan.get('customer_name') or ''}".strip() + ","
             if pa:
                 s += f" hôm {b.get('last_date_ddmm', 'trước')} bên em có tư vấn {h} mẫu {pa}"
@@ -366,10 +377,17 @@ def render_offline(plan):
                 asked = q.get("ask_topics") or []          # F1 (B2): chủ đề khách hỏi mà khối giá phải trả lời
                 if q.get("in_stock") is False:
                     s += ", hiện mẫu này đang tạm hết hàng" + (f", dự kiến có hàng lại ngày {_dm(q['restock_expected'])}"
-                                                              if "stock" in asked and q.get("restock_expected") else "")
-                elif "stock" in asked and q.get("in_stock"):
+                                                              if set(asked) & {'stock', 'restock'} and q.get("restock_expected") else "")
+                    if 'restock' in asked and not q.get('restock_expected'):
+                        s += ', hiện chưa có ngày nhập lại được xác nhận'
+                elif set(asked) & {'stock', 'restock'} and q.get("in_stock"):
                     s += ", hiện còn hàng"
                 note = _promo_note(q, asked, _covered(plan))
+                groups = q.get("size_groups") or []
+                if groups:
+                    # 25/11: giá theo nhóm size cùng phụ thu (mọi giá từ pricing.get_quote) — báo luôn, không bắt khách nói size trước
+                    s += f" cho size {', '.join(map(str, q.get('base_sizes') or []))}" + "".join(
+                        f"; size {', '.join(map(str, g['sizes']))} giá {_vnd(g['final_price_vnd'])}" for g in groups)
                 out.append(s + " ạ." + (f" {note}" if note else ""))
         elif g == "alternative_quote" and F.get("alternative"):
             a = F["alternative"]
@@ -390,9 +408,10 @@ def render_offline(plan):
             out.append(f"Theo ý {h}, em đã bỏ {', '.join(F.get('draft_removed') or ['món này'])} khỏi giỏ nháp, chưa lên đơn ạ.")
         elif g == "out_of_stock":
             r = F.get("restock_expected")
-            out.append("Dạ mẫu này hiện đang tạm hết hàng" + (f", dự kiến có hàng lại ngày {r}" if r else "") + " ạ.")
+            out.append("Dạ mẫu này hiện đang tạm hết hàng" + (f", dự kiến có hàng lại ngày {_dm(r)}" if r else ', hiện chưa có ngày nhập lại được xác nhận' if F.get('restock_asked') else "") + " ạ.")
         elif g == "discontinued":
-            out.append(f"Dạ mẫu {F.get('discontinued_name')} đã ngừng kinh doanh, bên em có mẫu thay thế là {F.get('successor_name')} ạ.")
+            out.append(f"Dạ mẫu {F.get('discontinued_name')} đã ngừng kinh doanh"
+                       + (f", bên em có mẫu thay thế là {F['successor_name']}" if F.get('successor_name') else '') + " ạ.")
         elif g == "ask_product":
             out.append(f"Dạ {h} đang quan tâm sản phẩm nào để em tư vấn ạ?")
         elif g == "ask_variant":
@@ -418,6 +437,10 @@ def render_offline(plan):
                                        # C (14/11, duyệt): đọc lại ĐÚNG địa chỉ đã ghi vào đơn để khách tự sửa nếu sai (không cắt chữ)
                                        + (f", giao về {o['address']}" if o.get("address") else "")
                                        + (", thanh toán khi nhận hàng (COD)" if o.get("payment_default") else "") + " ạ.")
+            if F.get("asked_variant_note"):
+                # 25/11 (a+b): biến thể lấy từ size / màu khách đã hỏi trong cuộc → nói rõ để khách sửa ngay nếu không đúng ý
+                out.append(f"Em lên đơn mẫu {F['asked_variant_note']} như {h} hỏi lúc nãy; nếu {h} cần size hoặc màu khác, "
+                           f"{h} báo em đổi ngay ạ.")
         elif g == "ask_need":
             miss = F.get("need_slots_missing") or []
             out.append(f"Dạ nhà mình có bé nhỏ không {h} ạ?" if "has_children" in miss else f"Dạ {h} dự định ngân sách khoảng bao nhiêu ạ?")
@@ -436,6 +459,9 @@ def render_offline(plan):
             ct = F["cart"]; out.append("Dạ " + ", ".join(f"{i['name']} {_vnd(i['final_price_vnd'])}"
                                                          + (f" (áp dụng {i['price_note']})" if i.get("price_note") else "")
                                                          for i in ct["items"]) + f", tổng {_vnd(ct['total_vnd'])} ạ.")
+        elif g == "confirm_channel_claim" and F.get("channel_claim"):
+            cc = F["channel_claim"]
+            out.append(f"Dạ {h} vừa nhắn {cc['channel_vi']} bên em hỏi mẫu {cc['product']} đúng không ạ?")
         elif g == "ask_prior_contact":
             out.append(f"Dạ em chưa thấy nội dung lần chat trước trong cuộc gọi này. {h.capitalize()} cho em xin tên mẫu hoặc gửi lại tin nhắn/báo giá cũ để em tiếp nối đúng sản phẩm nhé?")
         elif g == "gift_status" and F.get("gift"):
@@ -546,6 +572,25 @@ def render_offline(plan):
         elif g == "order_status":
             os_ = F.get("orders") or []
             out.append("Dạ " + "; ".join(f"đơn {o['order_id']} {ORDER_STATUS_VI.get(o.get('status'), 'đang ' + str(o.get('status')))}" + (f", mã vận đơn {o['tracking']}" if o.get("tracking") else "") + (f", dự kiến giao ngày {o['estimated_delivery_ddmm']}" if o.get("estimated_delivery_ddmm") else "") for o in os_) + " ạ." if os_ else f"Dạ em chưa thấy đơn nào của {h} ạ.")
+            for o in os_:
+                details = [o['product']] if o.get('product') else []
+                if type(o.get('qty')) is int:
+                    details.append(f"số lượng {o['qty']}")
+                if type(o.get('total_vnd')) is int:
+                    details.append(f"tổng tiền đã đặt {_vnd(o['total_vnd'])}")
+                elif type(o.get('price_vnd')) is int:
+                    details.append(f"đơn giá đã đặt {_vnd(o['price_vnd'])}")
+                if details:
+                    out.append(f"Đơn {o['order_id']} gồm " + ', '.join(details) + ' ạ.')
+            if F.get('delivery_address_asked'):
+                out.extend(f"Địa chỉ giao của đơn {o['order_id']} là {o['address']} ạ." if o.get('address')
+                           else f"Đơn {o['order_id']} hiện chưa có địa chỉ giao được xác nhận ạ." for o in os_)
+        elif g == "ask_purchase_relation":
+            out.append(f"{h.capitalize()} muốn tiếp tục hoặc sửa đơn đã có, hay đặt thêm một đơn mới ạ?")
+        elif g == "confirm_callback_time":
+            w = F.get("pending_callback")
+            out.append(f"Em chưa xác nhận được lịch gọi lại. {h.capitalize()} muốn em gọi ngày {_dm(w[:10])} lúc {w[11:16]} đúng không ạ?"
+                         if w else f"{h.capitalize()} muốn em gọi lại vào ngày nào, lúc mấy giờ ạ?")
         elif g == "callback_scheduled":
             c = F["callback"]; s = " ".join(x for x in (f"Dạ em hẹn gọi lại {h} lúc {c['callback_at'][11:16]}", c.get("weekday"), f"ngày {c.get('ddmm')}") if x)
             if c.get("moved_reason"): s += f" vì {c['moved_reason']}"
@@ -686,4 +731,4 @@ def render_offline(plan):
         elif g == "price_claim_unverified":
             out.append(f"Dạ mức giá {h} nhắc em chưa đối chiếu được với báo giá nào của bên em ạ"
                        + (f"; giá hiện tại em vừa báo là {_vnd(q.get('final_price_vnd'))}" if q.get("final_price_vnd") else "") + ".")
-    return " ".join(out) or f"Dạ vâng ạ."
+    return " ".join(out) or ("" if silent_ok else "Dạ vâng ạ.")

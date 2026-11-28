@@ -8,6 +8,7 @@
     python scripts/guidance_loop.py activate --pkg ... --by "Tên" [--reason ...] [--state data/c5/guidance]
     python scripts/guidance_loop.py rollback --by "Tên" [--reason ...] [--state ...]
     python scripts/guidance_loop.py status   [--state ...]
+    # 27/11: import / package nhận --kind understanding_guidance (gói riêng cho prompt bộ hiểu; regress / activate chỉ cho planner)
 
 - Bản nháp có thể kèm `tests` (dữ liệu, không code): [{"name", "customer_text", "agent_last"?, "asked_slot"?, "asks"?, "expect":
   "selected" | "not_selected"}]. Gói xuất tests vào regression/; `regress` chạy truy hồi thật (harness.guidance) trên gói.
@@ -30,9 +31,12 @@ from improve import guidance_edit as GE  # noqa: E402
 from improve import store as S  # noqa: E402
 
 SCHEMA = "planner_guidance/1"
+SCHEMAS = {"planner_guidance": SCHEMA, "understanding_guidance": "understanding_guidance/1"}
 STATE_DIR = os.path.join(ROOT, "data", "c5", "guidance")
 PAYLOAD_KEYS = ("version", "title", "audience", "tags", "applies_when", "exceptions", "guidance", "avoid", "examples",
                 "counterexamples", "requires_capabilities", "conflict_group", "asks_any")
+UG_PAYLOAD_KEYS = ("version", "title", "trigger", "direction", "state_all", "state_any", "error_codes", "guidance", "avoid",
+                   "examples", "counterexamples")
 
 
 def now():
@@ -43,9 +47,10 @@ def cmd_import(a):
     drafts = json.load(open(a.drafts, encoding="utf-8"))
     res = {"pending": [], "invalid": []}
     for d in drafts:
-        pl = {k: d[k] for k in PAYLOAD_KEYS if k in d}
+        keys = UG_PAYLOAD_KEYS if a.kind == "understanding_guidance" else PAYLOAD_KEYS
+        pl = {k: d[k] for k in keys if k in d}
         pl["guide_id"] = d.get("id")
-        prop = {"kind": "planner_guidance", "payload": pl, "source_gaps": list(d.get("source_refs") or []),
+        prop = {"kind": a.kind, "payload": pl, "source_gaps": list(d.get("source_refs") or []),
                 "title": d.get("title"), "tests": d.get("tests") or [], "classification": d.get("classification")}
         errs = S.validate(prop)
         if errs:
@@ -67,7 +72,7 @@ def cmd_review(a, approve):
 
 
 def cmd_package(a):
-    appr = [p for p in S.list_state("approved", a.root) if p["kind"] == "planner_guidance"]
+    appr = [p for p in S.list_state("approved", a.root) if p["kind"] == a.kind]
     if not appr:
         sys.exit("không có hướng dẫn đã duyệt")
     dup = GE.approved_duplicates(a.root)
@@ -84,7 +89,7 @@ def cmd_package(a):
             with open(os.path.join(a.out, "regression", f"{p['id']}_{i}.json"), "w", encoding="utf-8") as fh:
                 json.dump({"guide": p["id"], **tcase}, fh, ensure_ascii=False, indent=1)
     h = S.approved_hash(a.out)
-    meta = {"kind": "planner_guidance", "schema": SCHEMA, "name": a.name, "approved_hash": h, "n": len(appr), "by": a.by, "at": now(),
+    meta = {"kind": a.kind, "schema": SCHEMAS[a.kind], "name": a.name, "approved_hash": h, "n": len(appr), "by": a.by, "at": now(),
             "ids": [p["id"] for p in appr]}
     with open(os.path.join(a.out, "PACKAGE.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)
@@ -124,6 +129,8 @@ def regress(pkg):
 
 
 def cmd_regress(a):
+    if json.load(open(os.path.join(a.pkg, "PACKAGE.json"), encoding="utf-8")).get("kind") != "planner_guidance":
+        sys.exit("regress chỉ cho gói planner_guidance; gói understanding_guidance kiểm bằng tests/understanding_guidance_check.py")
     n, fails = regress(a.pkg)
     print(json.dumps({"tests": n, "fails": fails}, ensure_ascii=False, indent=1))
     return 1 if fails else 0
@@ -164,11 +171,13 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("import"); p.add_argument("--root", required=True); p.add_argument("--drafts", required=True)
     p.add_argument("--author", required=True)
+    p.add_argument("--kind", default="planner_guidance", choices=sorted(SCHEMAS))
     for n in ("approve", "reject"):
         p = sub.add_parser(n); p.add_argument("--root", required=True); p.add_argument("--id", required=True)
         p.add_argument("--by", required=True); p.add_argument("--reason", default="")
     p = sub.add_parser("package"); p.add_argument("--root", required=True); p.add_argument("--name", required=True)
     p.add_argument("--by", required=True); p.add_argument("--out", required=True)
+    p.add_argument("--kind", default="planner_guidance", choices=sorted(SCHEMAS))
     p = sub.add_parser("regress"); p.add_argument("--pkg", required=True)
     p = sub.add_parser("activate"); p.add_argument("--pkg", required=True); p.add_argument("--by", required=True)
     p.add_argument("--reason", default=""); p.add_argument("--state", default=STATE_DIR)

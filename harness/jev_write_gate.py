@@ -3,6 +3,7 @@ import json
 import time
 
 from core.config import settings
+from core.llm.deepseek import system_one_jev, usage_stage
 from core.pii import Redactor
 
 
@@ -45,14 +46,18 @@ ORDER_STATE_CRITERIA = {
     "unclear": "Khách có kể nhưng không rõ trạng thái nào.",
 }
 MODE_CRITERIA = {
-    "direct": "Khách yêu cầu làm thao tác đổi / trả ngay.",
-    "conditional": "Khách chỉ muốn làm nếu đạt một điều kiện khách nêu.",
-    "ask_info": "Khách mới hỏi thông tin (phí, điều kiện, có được không) trước khi quyết, chưa yêu cầu làm.",
+    "direct": "Khách yêu cầu làm thao tác đổi / trả ngay, không kèm câu hỏi phí / điều kiện (\"đổi giúp chị qua size L\").",
+    "conditional": "Khách chỉ muốn làm nếu đạt một điều kiện khách nêu (\"không mất gì thì em đổi giúp anh sang size 40\", "
+                   "\"nếu không mất phí thì đổi giùm chị\").",
+    "ask_info": "Khách mới HỎI thông tin (phí, điều kiện, có được không) trước khi quyết, chưa yêu cầu làm — kể cả khi cùng câu có nói "
+                "muốn / định đổi (\"chị định đổi tiếp sang size 42, mà lần đổi thứ hai có mất phí không em?\", \"đổi size thì có mất "
+                "tiền ship gì không em?\").",
     "defer": "Khách nói để sau / chưa quyết.",
     "unclear": "Chưa rõ khách yêu cầu làm hay chỉ hỏi.",
 }
 
 
+@usage_stage("write_gate")
 def assess(session, understanding, requests, turn, decider=None):
     """JEV xét từng thay đổi đã có đối tượng; một lỗi không cấp quyền ghi."""
     from harness.request_updates import revision
@@ -72,15 +77,18 @@ def assess(session, understanding, requests, turn, decider=None):
         out = {"decision": "hold_and_clarify", "request_id": rid, "target_ref": ref,
                "revision": expected, "evidence_turn": turn, "ms": 0}
         if update.get("error"):
-            results.append({**out, "error": update["error"]})
+            results.append({**out, "error": update["error"], "source": "normalization"})
             continue
         state = Redactor().redact({
-            "customer_text": session.turn_text, "customer_turn": turn, "recent_turns": session.history[-6:],
+            "customer_text": session.turn_text, "customer_turn": turn, "call_date": getattr(session, "today", None), "recent_turns": session.history[-6:],
             "proposed_update": {k: v for k, v in update.items() if k not in hidden} if scoped or moded else update,
             "all_updates": shown_all if settings.address_scope_gate or settings.write_path_gate else understanding.get("updates"),
             "requests": requests.items, "agent_proposal": requests.proposal,
             "response": understanding.get("response"), "safety": understanding.get("safety"),
             "revision": expected, "product_refs": requests.refmap,
+            "product_mentions": getattr(requests, "mentions", []),
+            "existing_orders": [{k: o[k] for k in ('order_id', 'status', 'lines', 'qty') if k in o}
+                                for o in ((getattr(session, 'brief', None) or {}).get('orders') or [])],
             "product_evidence": _product_evidence(session, requests),
         })
         started = time.perf_counter()
@@ -93,7 +101,7 @@ def assess(session, understanding, requests, turn, decider=None):
                 from typesafe_sdk import Choice
                 from harness.question_classifiers.jev_slots import _client
                 questions = {
-                    "decision": Choice(instructions="Xét ý khách trên đúng proposed_update; không tạo dữ liệu tool hoặc tự chọn mẫu khác. Khi action=continue, chỉ tiếp tục nếu cam kết cũ còn hiệu lực và câu mới không rút/hoãn nó.", criteria=decisions),
+                    "decision": Choice(instructions="Xét ý khách trên đúng proposed_update; không tạo dữ liệu tool hoặc tự chọn mẫu khác. Với place_order, purchase_consent=false có thể mở giỏ nháp để báo giá. Hỏi giá, hỏi khuyến mãi, chọn sản phẩm hoặc cung cấp size/màu/số lượng chỉ xác định giỏ cần báo giá, không tự cấp quyền đặt. Chỉ cho phép ghi khi khách nói rõ cam kết mua các dòng đó, hoặc khách chấp nhận rõ điều kiện mua sau khi điều kiện đã được xác minh. Nếu khách còn cân nhắc, chờ hỏi người khác, chỉ hỏi giá/khuyến mãi/tồn kho, hoặc nêu điều kiện chưa xác minh thì giữ purchase_consent=false. Bổ sung địa chỉ hoặc COD riêng lẻ không tự cấp quyền mua. Chốt rõ hoặc cam kết mua với điều kiện rõ vẫn hợp lệ khi có câu hỏi kèm theo. Khi action=continue và đã có cam kết, chỉ tiếp tục nếu cam kết cũ còn hiệu lực và câu mới không rút/hoãn nó. Với callback, kiểm callback_at theo call_date và lời khách/recent_turns; callback không cần sản phẩm hoặc target_ref. Ngày nghỉ do schedule.callback điều chỉnh sau khi gọi tool, không phải lý do giữ yêu cầu có ngày giờ đúng. Sai hoặc không chắc ngày giờ thì giữ chờ.", criteria=decisions),
                     "request_id": Choice(instructions="Giữ đúng ID của proposed_update.", criteria={rid: rid}),
                     "target_ref": Choice(instructions="Đối tượng của proposed_update; none nếu chưa phân giải.", criteria={ref: ref}),
                     "revision": Choice(instructions="Phiên bản trạng thái đang xét.", criteria={expected: expected}),
@@ -106,7 +114,7 @@ def assess(session, understanding, requests, turn, decider=None):
                 if moded:
                     questions["mode"] = Choice(instructions="Kiểu lời khách trong customer_text đối với thao tác đổi / trả này.",
                                                criteria=MODE_CRITERIA)
-                raw = _client().system_one(state=state, questions=questions, model=settings.jev_model)
+                raw = system_one_jev(_client(), state=state, questions=questions, model=settings.jev_model)
                 result = {key: raw.choices[key].choice for key in questions}
             else:
                 opts = {"decisions": decisions, "request_ids": [rid], "target_refs": [ref], "revision": expected}
@@ -135,6 +143,7 @@ def assess(session, understanding, requests, turn, decider=None):
         except Exception as exc:
             out["error"] = f"{type(exc).__name__}:{str(exc)[:120]}"
         out["ms"] = int((time.perf_counter() - started) * 1000)
+        out["source"] = "jev"
         results.append(out)
-    first = results[0] if len(results) == 1 else {"decision": "hold_and_clarify", "request_id": "none", "target_ref": "none"}
+    first = results[0] if len(results) == 1 else {"decision": None, "request_id": "none", "target_ref": "none"}
     return {**first, "updates": results, "state_revision": expected, "evidence_turn": turn}

@@ -13,8 +13,11 @@ Dòng origin=approved (do người duyệt qua improve/, giai đoạn 3) chỉ �
 """
 import json
 import re
+import threading
+from concurrent.futures import Future
 
 from core.config import settings
+from core.llm.deepseek import usage_stage
 from harness.lexicon import rx as lexrx
 
 MODES = {"add", "terminal", "rewrite_intent", "handler"}
@@ -420,8 +423,7 @@ def target_safety(c):
     s, u = c.s, _u(c)
     safety = set(u.get("safety") or [])
     reqs = set(u.get("requests") or [])
-    if settings.jev_write_gate and (getattr(s.reqs, "write_gate", None) or {}).get("decision") in \
-            ("hold_and_clarify", "reject_or_withdraw"):
+    if settings.jev_write_gate and not s.reqs.has_active("place_order"):
         reqs.discard("place_order")
     proxy = bool(getattr(s, "proxy_caller", False))
     if "asks_other_customer" in safety or PREDS_TARGET["proxy_info_ask"](c):
@@ -507,7 +509,8 @@ def h_opening_returning(c, row):                                                
                         "blocker": None if (suppressed or switched) else blocker,
                         "need": dict(list(need.items())[:1]), "objection": s.carried.get("objection"),
                         "stale_warnings": s.brief["stale_warnings"], **({"blocker_suppressed": True} if suppressed else {}),
-                        **({"focus_switched": {"from": c.prev_focus, "to": switched}} if switched else {})}
+                        **({"focus_switched": {"from": c.prev_focus, "to": switched}} if switched else {}),
+                        **({"early_sent": True} if getattr(s, "early_sent", None) else {})}
     c.goals.append("opening_returning")
     if any("KM" in w for w in s.brief["stale_warnings"]):
         c.goals.append("stale_promo")
@@ -682,6 +685,36 @@ def _doc_sentences(text, only_sku=None):
 
 
 def doc_answer(c, sku=None, order_date=None, about=None):
+    """S3 qua bảng nhớ của lượt (P1): lời gọi chạy trước (DL03) và các bước planner cùng prompt dùng chung một kết quả."""
+    return _doc_answer(c.text, c.s._why, sku, order_date, about, getattr(c.s, "doc_memo", None))
+
+
+_DOC_MEMO_LOCK = threading.Lock()
+
+
+def _memo_call(memo, prompt, why, compute):
+    """P1 (25/11): trong một lượt, mỗi prompt S3 chỉ gọi LLM một lần; lời gọi đến sau chờ đúng lời gọi đang chạy.
+    memo None (không qua session) → gọi thẳng như cũ."""
+    if memo is None:
+        return compute()
+    with _DOC_MEMO_LOCK:
+        fut = memo.get(prompt)
+        owner = fut is None
+        if owner:
+            fut = memo[prompt] = Future()
+    if not owner:
+        why("doc_memo", "hit")
+        return fut.result()
+    try:
+        res = compute()
+    except BaseException as e:
+        fut.set_exception(e)
+        raise
+    fut.set_result(res)
+    return res
+
+
+def _doc_answer(text, why, sku=None, order_date=None, about=None, memo=None):
     """S3 v6p14: trả lời bằng CÂU NGUYÊN VĂN trong tài liệu. Code truy hồi đoạn (có sku → chỉ đoạn nhắc đúng hãng của mẫu), tách
     câu; DeepSeek chỉ chọn SỐ THỨ TỰ câu trả lời trực tiếp + báo có ý không tài liệu nào trả lời. Câu đọc ra là câu tài liệu, không
     do model viết. → {"sentences", "unknown", "policy"} | None (không có đoạn / lỗi gọi → caller giữ hành vi cũ)."""
@@ -691,17 +724,23 @@ def doc_answer(c, sku=None, order_date=None, about=None):
     if sku:
         # câu hỏi thông số: truy hồi theo tên mẫu; chỉ giữ đoạn nhắc đúng hãng hoặc đúng mã mẫu (bảng thông số ghi theo SKU)
         brand = A.fold(par.get("brand") or "")
-        hits = A.knowledge.search(name + " " + c.text, k=6, order_date=order_date)
+        hits = A.knowledge.search(name + " " + text, k=6, order_date=order_date)
         hits = [h for h in hits if (brand and brand in A.fold(h["text"])) or (par.get("sku") and par["sku"] in h["text"])][:3]
     else:
-        hits = A.knowledge.search(c.text, k=3, order_date=order_date)
-    sents = [x for h in hits for x in _doc_sentences(h["text"], par.get("sku"))]
+        hits = A.knowledge.search(text, k=6, order_date=order_date)
+    # DL07 (25/11): câu có backtick là ghi chú cho người soạn tài liệu (tên trường code, vd `attributes.warranty_months`) → không đọc cho khách
+    sents = [x for h in hits for x in _doc_sentences(h["text"], par.get("sku")) if "`" not in x]
     if not sents:
         return None
-    prompt = ("Câu khách hỏi: " + c.text + ("\nSản phẩm đang nói: " + name if name else "") + "\nCác câu trong tài liệu của shop:\n"
+    prompt = ("Câu khách hỏi: " + text + ("\nSản phẩm đang nói: " + name if name else "") + "\nCác câu trong tài liệu của shop:\n"
               + "\n".join(f"[{i}] {x}" for i, x in enumerate(sents))
               + "\nanswers = số thứ tự các câu trả lời TRỰC TIẾP từng ý khách hỏi (tối đa 4; câu về đúng sản phẩm / trường hợp của khách); "
               "không chọn câu không liên quan. unknown = true nếu còn ý khách hỏi mà KHÔNG câu nào nói tới.")
+    return _memo_call(memo, prompt, why, lambda: _pick_sentences(prompt, sents, hits, why))
+
+
+@usage_stage("policy_answer")
+def _pick_sentences(prompt, sents, hits, why):
     schema = {"type": "object", "required": ["answers", "unknown"], "additionalProperties": False,
               "properties": {"answers": {"type": "array", "items": {"type": "integer"}}, "unknown": {"type": "boolean"}}}
     try:
@@ -709,7 +748,7 @@ def doc_answer(c, sku=None, order_date=None, about=None):
         d = LLM("qwen" if settings.deepseek_simulated else "deepseek").json(prompt, schema=schema, cache=False, max_tokens=120,
                                                                            timeout=settings.understanding_timeout_s)
     except Exception as e:  # noqa: BLE001 — lỗi gọi → hành vi cũ
-        c.s._why("doc_answer_error", f"{type(e).__name__}"[:40])
+        why("doc_answer_error", f"{type(e).__name__}"[:40])
         return None
     ids = list(dict.fromkeys(i for i in (d or {}).get("answers") or [] if isinstance(i, int) and not isinstance(i, bool)
                              and 0 <= i < len(sents)))[:4]
@@ -1115,19 +1154,14 @@ def _prepare_target(c):
     A, s, text, f, u = _A(), c.s, c.text, c.f, c.u
     asks = set(u.get("asks") or [])
     reqs = set(u.get("requests") or [])
-    if settings.jev_write_gate and ((getattr(s.reqs, "write_gate", None) or {}).get("decision") in
-                                    ("hold_and_clarify", "reject_or_withdraw") or s.reqs.order_gate):
+    if settings.jev_write_gate and (not s.reqs.has_active("place_order") or s.reqs.order_gate):
         reqs.discard("place_order")
-    mentioned = A.find_products(text)                                   # parser catalog (tên / mã mẫu)
+    mentioned = list(getattr(s, "turn_mentioned", None) or [])
     c.gift_q = "gift" in asks
     if c.gift_q:
         mentioned = [x for x in mentioned if x not in A.GIFT_SKUS]
-    else:
-        # 13/11 (duyệt): chuẩn hóa mã phụ kiện bằng CÙNG hàm đã dựng ứng viên cho DeepSeek (agent.normalize_accessories):
-        # "màng lọc … <máy>" là phụ kiện của máy đó, không phải máy; "màng lọc" không gắn tên máy → của máy duy nhất / mẫu đang bàn
-        mentioned, c.accessory_norm = A.normalize_accessories(text, mentioned, s.focus)
     c.name_choices = None
-    if settings.pick_by_name and not mentioned:
+    if settings.pick_by_name and not mentioned and (u.get("ambiguity") != "needs_clarification"):
         # S2 v6p13: parser không thấy tên → dùng tên khách gọi đã khớp catalog ở bộ hiểu (span nguyên văn, mã trong danh mục):
         # một mẫu → mẫu được nhắc; 2–4 mẫu → hỏi chọn; nhiều hơn → như cũ (tư vấn theo nhóm)
         picked = ((s.u_turn or {}).get("name_pick") or {}).get("skus") or []
@@ -1136,7 +1170,7 @@ def _prepare_target(c):
         elif 2 <= len(picked) <= 4:
             c.name_choices = [A.product_name(x) for x in picked]
     c.mentioned = mentioned
-    c.alt = None if mentioned else (A.find_by_model_token(text, s.focus) if s.focus else None)
+    c.alt = None
     c.asking = bool(u.get("asks_question"))
     c.takes = takes = bool(reqs & {"place_order", "add_to_cart"})
     c.compare = bool(c.alt) or bool(mentioned and s.focus and A.mt._parent(mentioned[-1])[0]["sku"] != A.mt._parent(s.focus)[0]["sku"]

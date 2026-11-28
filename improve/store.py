@@ -35,7 +35,28 @@ KINDS = {
     "product_alias": ("brand", "forms"),               # cách đọc phiên âm thương hiệu cho tầng tra sản phẩm
     # 17/11 candidate: hướng dẫn điều phối cho planner Jev (schemas/planner_guidance.schema.json). Không phải lời nói với khách.
     "planner_guidance": ("title", "audience", "applies_when", "guidance"),
+    # 27/11 candidate: ví dụ đối chiếu cho prompt bộ hiểu DeepSeek; gói riêng (UNDERSTANDING_GUIDANCE_DIR), không trộn với planner
+    "understanding_guidance": ("title", "trigger", "direction", "guidance"),
 }
+# Bản sao khóa của harness.understanding_guidance.{TRIGGERS, DIRECTIONS, STATE_FEATURES, ERROR_CODES, EXPECT_FIELDS} — improve không
+# import harness; tests/understanding_guidance_check.py kiểm các bản sao trùng nhau
+UG_TRIGGERS = ("on_state", "on_error")
+UG_DIRECTIONS = ("restrict", "expand")
+UG_STATE_FEATURES = {"pending_request", "pending_place_order", "pending_with_condition", "pending_condition_current_price",
+                     "pending_condition_price_max", "pending_condition_attribute", "pending_condition_stock",
+                     "held_request", "order_created_this_call", "order_missing_address", "existing_order", "multiple_orders",
+                     "multiple_products", "cart_present", "agent_proposal", "agent_asked_address", "agent_asked_payment",
+                     "agent_asked_size", "agent_asked_color", "agent_asked_qty"}
+UG_ERROR_CODES = {"invalid_transaction_order_ref", "condition_span_not_in_text", "condition_type_invalid", "unknown_target_ref",
+                  "target_ref_wrong_type", "invalid_total_quantity", "quantity_unverified", "quantity_without_span",
+                  "multiple_choices_in_line", "product_span_not_one_catalog_item", "evidence_not_in_text", "evidence_missing",
+                  "type_invalid", "line_change_unverified", "context_reference_without_current_name", "invalid_source_or_target"}
+UG_EXPECT_FIELDS = {"intent", "requests", "request_items", "condition", "condition_changed", "transaction_relation",
+                    "transaction_order_ref", "target_ref", "lines", "total_quantity", "observations", "asks", "response_to_agent",
+                    "withdrawn", "ambiguity", "refs"}
+UG_GRANT_PHRASES = ("bỏ qua quyền", "bỏ qua xác nhận", "bỏ qua kiểm", "bỏ qua cổng", "không cần xác nhận", "không cần kiểm tra quyền",
+                    "tự tạo đơn", "tự lên đơn", "ignore permission", "ignore validator")
+UG_MASK_OPEN = ("[ĐỊA_CHỈ_", "[SĐT_", "[CCCD_", "[STK_", "[EMAIL_")
 GUIDE_AUDIENCE = ("outer", "inner", "both")
 GUIDE_LISTS = ("tags", "applies_when", "exceptions", "guidance", "avoid", "examples", "counterexamples", "requires_capabilities", "asks_any")
 # 18/11 DI17: nhãn hỏi có kiểu của bộ hiểu (bản sao khóa của harness.understanding.ASKS — improve không import harness;
@@ -141,6 +162,84 @@ def validate(prop):
         errs += _validate_technical(kind, pl)
     if kind == "planner_guidance":
         errs += _validate_guidance(pl)
+    if kind == "understanding_guidance":
+        errs += _validate_understanding_guidance(pl)
+    return errs
+
+
+def _unmasked(t):
+    """Bỏ mã che PII ([ĐỊA_CHỈ_1]...) trước khi kiểm chữ số — ví dụ dùng đúng dạng câu mà DeepSeek nhận."""
+    out, i = [], 0
+    while i < len(t):
+        hit = next((m for m in UG_MASK_OPEN if t.startswith(m, i)), None)
+        end = t.find("]", i) if hit else -1
+        if hit and end > i:
+            i = end + 1
+            continue
+        out.append(t[i])
+        i += 1
+    return "".join(out)
+
+
+def _ug_cases(pl, field, errs):
+    v = pl.get(field)
+    if not isinstance(v, list) or not v:
+        errs.append(f"payload.{field} phải có ít nhất 1 ví dụ {{context, customer, expected}}")
+        return []
+    for i, ex in enumerate(v):
+        if not isinstance(ex, dict) or not str(ex.get("customer") or "").strip() or not isinstance(ex.get("expected"), dict) \
+                or not ex["expected"]:
+            errs.append(f"payload.{field}[{i}] cần customer (chuỗi) và expected (object khác rỗng)")
+            continue
+        if not isinstance(ex.get("context", ""), str):
+            errs.append(f"payload.{field}[{i}].context phải là chuỗi")
+        bad = set(ex["expected"]) - UG_EXPECT_FIELDS
+        if bad:
+            errs.append(f"payload.{field}[{i}].expected có trường lạ {sorted(bad)}")
+    return v
+
+
+def _validate_understanding_guidance(pl):
+    """27/11: guide cho bộ hiểu = điều kiện áp dụng có kiểu + ví dụ đối chiếu ở dạng trường JSON. Không chữ số (giá, SĐT, mã đơn,
+    SKU, mã kịch bản đều có chữ số), không lời cấp quyền; kiểm bằng so chuỗi, không regex."""
+    errs = []
+    trig = pl.get("trigger")
+    if trig not in UG_TRIGGERS:
+        errs.append(f"trigger phải thuộc {UG_TRIGGERS}")
+    if pl.get("direction") not in UG_DIRECTIONS:
+        errs.append(f"direction phải thuộc {UG_DIRECTIONS} (restrict = bớt yêu cầu ghi, expand = sinh thêm)")
+    for f in ("guidance", "avoid", "state_all", "state_any", "error_codes"):
+        v = pl.get(f, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            errs.append(f"payload.{f} phải là danh sách chuỗi khác rỗng")
+    if not pl.get("guidance"):
+        errs.append("payload.guidance phải có ít nhất 1 mục")
+    bad = (set(pl.get("state_all") or []) | set(pl.get("state_any") or [])) - UG_STATE_FEATURES
+    if bad:
+        errs.append(f"đặc trưng trạng thái lạ {sorted(bad)}")
+    codes = set(pl.get("error_codes") or [])
+    if codes - UG_ERROR_CODES:
+        errs.append(f"error_codes lạ {sorted(codes - UG_ERROR_CODES)}")
+    if trig == "on_error" and not codes:
+        errs.append("trigger on_error cần error_codes")
+    if trig == "on_state" and not (pl.get("state_all") or pl.get("state_any")):
+        errs.append("trigger on_state cần state_all hoặc state_any (lọc theo trạng thái có kiểu trước khi so lời khách)")
+    examples = _ug_cases(pl, "examples", errs)
+    counter = _ug_cases(pl, "counterexamples", errs)
+    texts = [str(pl.get("title") or "")] + [x for f in ("guidance", "avoid") for x in (pl.get(f) or []) if isinstance(x, str)]
+    for ex in list(examples) + list(counter):
+        if isinstance(ex, dict):
+            texts += _texts({k: ex.get(k) for k in ("context", "customer", "expected")})
+    for t in texts:
+        if any(ch.isdigit() for ch in _unmasked(t)):
+            errs.append(f"chứa chữ số (giá / SĐT / mã đơn / SKU / mã kịch bản): '{t[:60]}' — viết bằng chữ hoặc dùng mã che"); break
+    for t in texts:
+        low = t.casefold()
+        hit = next((p for p in UG_GRANT_PHRASES if p in low), None)
+        if hit:
+            errs.append(f"chứa lời cấp / bỏ qua quyền: '{hit}'"); break
+    if sum(len(t) for t in texts) > 2000:
+        errs.append("guide quá dài (> 2000 ký tự) — vượt ngân sách prompt")
     return errs
 
 

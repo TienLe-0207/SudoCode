@@ -11,6 +11,7 @@ import json
 
 from core import log as cclog
 from core.config import settings
+from core.llm.deepseek import usage_stage
 
 log = cclog.get("summary")
 SENTIMENTS = ["binh_thuong", "hai_long", "kho_chiu", "gian"]
@@ -26,6 +27,7 @@ def backend(generator_backend):
     return b
 
 
+@usage_stage("summarize")
 def summarize(kind, facts, history, allowed_money, generator_backend, max_chars):
     b = backend(generator_backend)
     if kind == "handoff":

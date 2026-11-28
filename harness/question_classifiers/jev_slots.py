@@ -4,6 +4,7 @@ import threading
 import time
 
 from core.config import settings
+from core.llm.deepseek import system_one_jev, usage_stage
 from core.pii import Redactor
 from harness.llm_extract import QUESTION_SLOTS
 
@@ -41,6 +42,7 @@ def _client():
     return _LOCAL.client
 
 
+@usage_stage("audit_questions")
 def classify_agent_questions(text, known_values, meta=None):
     """Classify every agent sentence; use rules for each invalid or failed result."""
     if settings.jev_simulated:
@@ -57,7 +59,7 @@ def classify_agent_questions(text, known_values, meta=None):
         safe = Redactor().redact({"agent_sentence": sentence, "known_values": known_values})
         try:
             requests += 1
-            result = _client().system_one(
+            result = system_one_jev(_client(),
                 state={"role": "nhân viên chăm sóc khách hàng", **safe},
                 questions={"slot": Choice(instructions=SLOT_INSTRUCTIONS, criteria=SLOT_CRITERIA),
                            "type": Choice(instructions=TYPE_INSTRUCTIONS, criteria=TYPE_CRITERIA)},

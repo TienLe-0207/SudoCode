@@ -70,27 +70,46 @@ def guidance_package(path):
     """Nạp gói hướng dẫn ĐÃ ĐÓNG tại `path` (PLANNER_GUIDANCE_DIR). → {"hash", "schema", "guides": [DTO]} — bản sao bất biến cho
     phiên khóa lại. Chỉ approved/ (pending / rejected không bao giờ tới agent); loại khác planner_guidance hoặc mục không hợp lệ
     → GuidanceScopeError; approved_hash phải khớp PACKAGE.json (sửa tay sau khi đóng gói → từ chối)."""
+    keep = ("id", "guide_id", "version", "title", "audience", "tags", "applies_when", "exceptions", "guidance", "avoid", "examples",
+            "counterexamples", "requires_capabilities", "conflict_group", "asks_any")   # 18/11 DI17: asks_any = metadata lọc của code
+    return _closed_package(path, "planner_guidance", keep, "PLANNER_GUIDANCE_DIR")
+
+
+def understanding_guidance_package(path):
+    """27/11 candidate: gói ĐÃ ĐÓNG kind=understanding_guidance (UNDERSTANDING_GUIDANCE_DIR) — cùng luật đóng gói với gói planner
+    nhưng là gói riêng. direction=expand (guide làm sinh thêm yêu cầu ghi) bị từ chối khi UG_ALLOW_EXPAND tắt."""
+    keep = ("id", "guide_id", "version", "title", "trigger", "direction", "state_all", "state_any", "error_codes", "guidance",
+            "avoid", "examples", "counterexamples")
+    out = _closed_package(path, "understanding_guidance", keep, "UNDERSTANDING_GUIDANCE_DIR")
+    expand = [g["id"] for g in out["guides"] if g.get("direction") == "expand"]
+    if expand and not settings.ug_allow_expand:
+        _gcache.pop(path, None)
+        raise GuidanceScopeError(f"gói có guide direction=expand {expand} — cần UG_ALLOW_EXPAND=1 và người duyệt riêng")
+    return out
+
+
+def _closed_package(path, kind, keep, env_name):
+    """→ {"hash", "schema", "name", "guides": tuple bất biến}. Thiếu PACKAGE.json / sai loại / có loại khác / mục bị loại khi nạp /
+    hash lệch → GuidanceScopeError (từ chối mở phiên)."""
     import json as _json
     import os as _os
     if path in _gcache:
         return _gcache[path]
     pj = _os.path.join(path, "PACKAGE.json")
     if not _os.path.exists(pj):
-        raise GuidanceScopeError(f"PLANNER_GUIDANCE_DIR={path!r} không có PACKAGE.json (chỉ nạp gói đã đóng)")
+        raise GuidanceScopeError(f"{env_name}={path!r} không có PACKAGE.json (chỉ nạp gói đã đóng)")
     meta = _json.load(open(pj, encoding="utf-8"))
-    if meta.get("kind") != "planner_guidance":
-        raise GuidanceScopeError(f"PACKAGE.json kind={meta.get('kind')!r} ≠ planner_guidance")
+    if meta.get("kind") != kind:
+        raise GuidanceScopeError(f"PACKAGE.json kind={meta.get('kind')!r} ≠ {kind}")
     from improve.loader import load_approved
     data = load_approved(path)
-    bad = {k: len(v) for k, v in data["items"].items() if k != "planner_guidance" and v}
+    bad = {k: len(v) for k, v in data["items"].items() if k != kind and v}
     if bad or data["skipped"]:
         raise GuidanceScopeError(f"gói hướng dẫn có loại khác {bad} hoặc mục không hợp lệ {[s[0] for s in data['skipped']]}")
     if data["hash"] != meta.get("approved_hash"):
         raise GuidanceScopeError(f"approved_hash {data['hash']} ≠ PACKAGE.json {meta.get('approved_hash')} (gói bị sửa sau khi đóng)")
-    keep = ("id", "guide_id", "version", "title", "audience", "tags", "applies_when", "exceptions", "guidance", "avoid", "examples",
-            "counterexamples", "requires_capabilities", "conflict_group", "asks_any")   # 18/11 DI17: asks_any = metadata lọc của code
     guides = tuple(_json.loads(_json.dumps({k: g.get(k) for k in keep if g.get(k) is not None}, ensure_ascii=False))
-                   for g in data["items"]["planner_guidance"])
+                   for g in data["items"][kind])
     out = {"hash": data["hash"], "schema": meta.get("schema"), "name": meta.get("name"), "guides": guides}
     _gcache[path] = out
     return out

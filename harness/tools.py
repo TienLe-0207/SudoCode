@@ -8,6 +8,7 @@ Dữ liệu catalog TĨNH (tên, biến thể, danh sách KM, ngày nghỉ) vẫ
 mọi thao tác có trạng thái hoặc phụ thuộc ngày (giá, tồn kho, đơn, lịch, chuyển máy, tra CRM) đi qua tool.
 """
 import importlib.util
+import copy
 import os
 import re
 import time
@@ -38,6 +39,7 @@ class ToolBox:
             connection("commerce").call("world.reset", {})
             return
         mt._ORDERS.clear(); mt._CALLBACKS.clear(); mt._TICKETS.clear(); mt._ONCE_USED.clear()
+        getattr(mt, '_ADDRESS_UPDATES', {}).clear()
 
     def call(self, name, **args):
         args = {k: v for k, v in args.items() if v is not None}
@@ -51,6 +53,12 @@ class ToolBox:
                     res = connection("commerce").call(name, args)
                 except McpToolError as e:
                     res = {"error": "tool_exception", "detail": str(e)}
+            elif name == 'order.status':
+                from harness import order_ext
+                res = order_ext.order_status(mt, **args)
+            elif name == 'order.update' and 'new_address' in args:
+                from harness import order_ext
+                res = order_ext.order_update(mt, **args)
             elif name == "order.update" and args.get("line_sku"):
                 from harness import order_ext                  # v6p15: tham số riêng line_sku (LINE_SKU_UPDATE)
                 res = order_ext.order_update(mt, **args) if order_ext.line_sku_enabled() else {"error": "line_sku_disabled"}
@@ -61,8 +69,8 @@ class ToolBox:
                 res = mt.TOOLS[name](**args)
         except Exception as e:
             res = {"error": "tool_exception", "detail": f"{type(e).__name__}: {e}"}
-        self.log.append({"name": name, "args": args, "result": res, "ms": int((time.perf_counter() - t0) * 1000)})
-        return res
+        self.log.append({"name": name, "args": copy.deepcopy(args), "result": copy.deepcopy(res), "ms": int((time.perf_counter() - t0) * 1000)})
+        return copy.deepcopy(res)
 
     def take_log(self):
         out, self.log = self.log, []

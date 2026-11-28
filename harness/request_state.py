@@ -27,6 +27,7 @@ Hoàn thiện 11/11 (PHAN-BIEN-VA-BAN-GIAO-HOAN-THIEN-PLANNER-TARGET, mục 4 + 
 - Executor chọn đúng một yêu cầu (`select`) rồi xin quyền GHI bằng chính request ID đó (`authorize(req_id=...)`).
 - Revision có thêm thanh toán / địa chỉ kèm NGUỒN; đổi giá trị mà không phải do khách nói từ lượt mở yêu cầu → revision_changed.
 """
+import copy
 import re
 
 from core.config import settings
@@ -86,22 +87,6 @@ def seen_prices(s):
     if pq:
         out.add(pq)
     return out
-
-
-def order_gate(s, text):
-    """→ (lý do chặn | None, số tiền không khớp). Thứ tự: tự xưng hệ thống → giá chưa khớp → không có lệnh đặt rõ."""
-    f = fold(text or "")
-    if PSEUDO_SYSTEM_RX.search(f):
-        return "pseudo_system", []
-    amounts = [v for v in stated_vnd(f) if v >= 100_000]
-    if amounts:
-        known = seen_prices(s)
-        bad = [v for v in amounts if v not in known]
-        if bad:
-            return "price_unconfirmed", bad
-    if not ORDER_CMD_RX.search(f):
-        return "intent_only", []
-    return None, []
 
 
 # ---------------------------------------------------------------------- V41-1 (15/11, chỉ B2): kiểm CỨNG quyền tạo đơn
@@ -590,6 +575,8 @@ class RequestState:
     def __init__(self):
         self.items, self.seq = [], 0
         self.refmap = {}                 # ref → target (dựng lại mỗi lượt ở context())
+        self.product_refs = {}
+        self.mentions = []
         self.proposal = None             # đề nghị nhân viên vừa nêu: {"goal", "kind", "target", "revision"}
         self.hold = None                 # lý do không ghi lượt này (câu mơ hồ / lỗi bộ hiểu / câu bị cắt)
         self.events = []                 # sự kiện của lượt hiện tại (trace)
@@ -610,6 +597,17 @@ class RequestState:
         self.completion = None
         self._prop0 = None
         self.held_candidate = None       # ứng viên Jev giữ chờ; chưa có quyền ghi
+
+    def remember_product(self, sku, span, turn, antecedent=None, attributes=None):
+        import copy
+        entry = {"sku": sku, "span": span, "turn": turn, "antecedent": antecedent,
+                 "attributes": attributes or {}}
+        found = next((m for m in self.mentions if all(m.get(k) == v for k, v in entry.items())), None)
+        if found is None:
+            found = {"id": f"M{len(self.mentions) + 1}", **copy.deepcopy(entry)}
+            self.mentions.append(found)
+        self.refmap[found["id"]] = {"type": "product", "skus": (sku,)}
+        return found["id"]
 
     def retain_held(self, gate):
         """Giữ cùng bản ghi qua hold; held không nằm trong tập trạng thái được thực thi."""
@@ -650,9 +648,11 @@ class RequestState:
                 cut.append(par)
                 continue
             seen.append(par)
-            ref = f"P{len(seen)}"
+            ref = self.product_refs.setdefault(par, f"P{len(self.product_refs) + 1}")
             self.refmap[ref] = {"type": "product", "skus": (par,)}
-            cands.append({"ref": ref, "kind": "product", "sku": par, "name": product_name(par), "role": role})
+            asked = (getattr(s, "asked_variants", None) or {}).get(par) or set()
+            cands.append({"ref": ref, "kind": "product", "sku": par, "name": product_name(par), "role": role,
+                          **({"asked_variant": product_name(next(iter(asked)))} if len(asked) == 1 else {})})
         if cut:
             self.truncated["products"] = cut
         if not getattr(s, "proxy_caller", False):          # người tự xưng người nhà: không đưa đơn của khách vào ngữ cảnh
@@ -673,6 +673,9 @@ class RequestState:
             self.refmap["CART"] = {"type": "product", "skus": tuple(dict.fromkeys(_parent(x) for x in s.cart))}
         if s.discussed:
             self.refmap["ALL"] = {"type": "product", "skus": tuple(dict.fromkeys(_parent(x) for x in s.discussed))}
+        for mention in self.mentions:
+            self.refmap[mention["id"]] = {"type": "product", "skus": (mention["sku"],)}
+            cands.append({"ref": mention["id"], "kind": "product_mention", **mention})
         pending = [{"id": r["id"], "kind": r["kind"], "status": r["status"], "target": self._target_name(r["target"]),
                     "lines": r.get("lines"), "condition": r.get("condition"), "missing": r.get("missing")}
                    for r in self.items if r["status"] in ACTIVE + (PARKED, "held")]
@@ -682,6 +685,10 @@ class RequestState:
         ptgt = (self.proposal or {}).get("target")
         from harness.jev_write_gate import _product_evidence
         return {"candidates": cands, "pending": pending, "groups": groups,
+                "transactions": [{"id": r["id"], "status": r["status"], "lines": r.get("lines"),
+                                  "outcome": r.get("outcome")} for r in self.items if r["kind"] == "place_order"],
+                "existing_orders": [{k: o[k] for k in ('order_id', 'status', 'lines', 'qty', 'created_on') if k in o}
+                                    for o in known_orders(s)],
                 "product_evidence": _product_evidence(s, self), "held_request": self.held_candidate,
                 "agent_proposal": (self.proposal or {}).get("goal"),
                 "agent_proposal_items": [product_name(x) for x in (ptgt or {}).get("skus") or ()]
@@ -1132,7 +1139,7 @@ class RequestState:
         pq = None
         if "ask_address" in goals:
             owners = list(self.q_intent)
-            lacking = [o["order_id"] for o in getattr(s, "orders_created", None) or [] if not o.get("address")]
+            lacking = [o["order_id"] for o in self.address_orders(s) if not o.get("address")]
             if not owners and len(lacking) == 1 and self.done_orders_ok():
                 owners = [("complete", lacking[0])]          # hỏi địa chỉ cho ĐÚNG đơn vừa tạo còn thiếu
             if len(owners) == 1:
@@ -1160,6 +1167,8 @@ class RequestState:
         thủ" ở danh sách yêu cầu đã mở."""
         raw = list(u.get("request_items") or [])
         if len(raw) > 1 or any(i.get("kind") not in kinds for i in raw) or u.get("withdrawn"):
+            return False
+        if kinds == ('place_order',) and any(i.get('transaction_relation') in ('new', 'additional', 'modify', 'unclear') for i in raw):
             return False
         act = (u.get("response") or {}).get("act")
         if act in ("decline", "defer") or (act == "accept" and self._prop0 and self._prop0.get("kind") not in kinds):
@@ -1220,15 +1229,33 @@ class RequestState:
             self._bound_turn.add(fold(str(a["value"])))
             self._event("address_bound", id=r["id"], via="answer_address")
         elif kind == "complete":
-            o = next((x for x in getattr(s, "orders_created", None) or [] if x["order_id"] == ref and not x.get("address")), None)
-            if o is None or self.has_active("change_order_address"):
-                return
-            if not self._single_purpose(s, u, ("place_order",), self._order_parents([o])):
-                self._event("completion_not_bound", order_id=ref, why="answer_not_single")
-                return
-            self.completion = {**a, "order_id": ref, "turn": turn, "via": "answer_address", "q_turn": pq["turn"]}
-            self._bound_turn.add(fold(str(a["value"])))
-            self._event("completion_bound", order_id=ref)
+            completion = self.completion_answer(s, u, turn)
+            if completion:
+                self.completion = completion
+                self._bound_turn.add(fold(str(a["value"])))
+                self._event("completion_bound", order_id=ref)
+
+    def completion_answer(self, s, u, turn):
+        pq = self.pending_q
+        if not pq or pq["slot"] != "address" or pq["turn"] != turn - 1 or pq["owner"][0] != "complete" \
+                or self.has_active("change_order_address"):
+            return None
+        a = self._one_address(u)
+        ref = pq["owner"][1]
+        order = next((o for o in self.address_orders(s) if o["order_id"] == ref and not o.get("address")), None)
+        raw = u.get("request_items") or []
+        buys = any(x.get("total_quantity") or x.get("condition") or x.get("condition_changed") or x.get("new_request")
+                   or any(any(line.get(k) is not None for k in ("size", "color", "qty", "qty_error"))
+                          for line in x.get("lines") or []) for x in raw)
+        if a and order and not buys and self._single_purpose(s, u, ("place_order",), self._order_parents([order])):
+            return {**a, "order_id": ref, "turn": turn, "via": "answer_address", "q_turn": pq["turn"]}
+
+    def address_orders(self, s):
+        linked = {r.get('existing_order_id') for r in self.items if r.get('existing_order_id') and r['status'] in ('done', 'partial')
+                  and self.authorized_payload(r)}
+        created = {o['order_id'] for o in getattr(s, 'orders_created', None) or []}
+        return [o for o in known_orders(s) if o['order_id'] in linked | created
+                and o.get('status') not in ('cancelled', 'returned', 'delivered', 'shipped')]
 
     def completion_for(self, s):
         """Binding bổ sung địa chỉ còn hiệu lực ở lượt này cho đúng một đơn vừa tạo còn thiếu địa chỉ, hoặc None."""
@@ -1237,15 +1264,17 @@ class RequestState:
         if (not cb or cb.get("turn") != self.turn) and cont and cont.get("turn") == self.turn                 and not self.has_active("change_order_address"):
             # v6p5 (23/11): lượt tiếp tục đơn vừa tạo (request_updates._created_order_continuation) có đúng MỘT địa chỉ của chính khách
             # → bổ sung cho đúng đơn đó nếu đơn còn thiếu địa chỉ (không cần câu hỏi địa chỉ ở lượt ngay trước)
-            o = next((x for x in getattr(s, "orders_created", None) or [] if x["order_id"] == cont["order_id"] and not x.get("address")), None)
+            permitted = any(r.get('existing_order_id') == cont['order_id'] and r.get('intent_authorized')
+                            and r['status'] in ACTIVE + ('done', 'partial') for r in self.items)
+            o = next((x for x in self.address_orders(s) if permitted and x["order_id"] == cont["order_id"] and not x.get("address")), None)
             a = self._one_address(getattr(s, "u_turn", None))
-            if o is not None and a:
+            if o is not None and a and self._single_purpose(s, getattr(s, 'u_turn', None) or {}, ('place_order',), self._order_parents([o])):
                 self.completion = cb = {**a, "order_id": o["order_id"], "turn": self.turn, "via": "continuation_of_created_order"}
                 self._event("completion_bound", order_id=o["order_id"], via="continuation")
         if settings.write_path_gate and (not cb or cb.get("turn") != self.turn) and not self.has_active("change_order_address"):
             # v6p12 (H13-038–040): câu hỏi địa chỉ hết hiệu lực khi có lượt xen (sửa dòng) → vẫn bổ sung cho ĐÚNG MỘT đơn vừa tạo còn
             # thiếu địa chỉ, khi lượt chỉ có một địa chỉ của chính khách và không phục vụ việc nào khác
-            lacking = [x for x in getattr(s, "orders_created", None) or [] if not x.get("address")]
+            lacking = [x for x in self.address_orders(s) if not x.get("address")]
             u = getattr(s, "u_turn", None) or {}
             a = self._one_address(u)
             if len(lacking) == 1 and a and self._single_purpose(s, u, ("place_order",), self._order_parents(lacking)):
@@ -1253,7 +1282,7 @@ class RequestState:
                 self._event("completion_bound", order_id=lacking[0]["order_id"], via="created_order_lacking_address")
         if not cb or cb.get("turn") != self.turn or self.has_active("change_order_address"):
             return None
-        o = next((x for x in getattr(s, "orders_created", None) or [] if x["order_id"] == cb["order_id"] and not x.get("address")), None)
+        o = next((x for x in self.address_orders(s) if x["order_id"] == cb["order_id"] and not x.get("address")), None)
         return (cb, o) if o is not None else None
 
     def bound_address(self, r):
@@ -1480,6 +1509,20 @@ class RequestState:
             additional = False
             if kind == "place_order":
                 p = facts.get("proposal") or {}
+                if "request_id" in p:
+                    from harness.request_updates import line_quantities, payload_revision
+                    r = next((x for x in self.items if x["id"] == p["request_id"] and x.get("quote_only")
+                              and x["status"] == "held" and not x.get("missing")), None)
+                    items = (facts.get("cart") or {}).get("items") or []
+                    if r and "cart_total" in goals and items and line_quantities(r["lines"]) == line_quantities(
+                            [{"sku": item["sku"], "qty": 1} for item in items]):
+                        self.proposal = {"goal": g, "kind": kind, "target": copy.deepcopy(r["target"]),
+                                         "request_id": r["id"], "lines": copy.deepcopy(r["lines"]),
+                                         "payload_revision": payload_revision(r),
+                                         "revision": {"exact_units": True, "units": sorted(
+                                             [item["sku"], item["final_price_vnd"]] for item in items)}}
+                        break
+                    continue
                 sel = tuple(p.get("skus") or ())
                 if not sel and (facts.get("quote") or {}).get("sku"):
                     sel = (facts["quote"]["sku"],)
@@ -1514,6 +1557,13 @@ class RequestState:
         return not (men - _parents_of(tgt))
 
     # ------------------------------------------------------------------ cấp quyền ghi cho executor
+    @staticmethod
+    def authorized_payload(r):
+        from harness.request_updates import payload_revision
+        gate = r.get('write_gate') or {}
+        return bool(r.get('intent_authorized') and gate.get('request_id') == r['id'] and gate.get('evidence_turn') == r.get('turn')
+                    and gate.get('payload_revision') == payload_revision(r))
+
     def authorize(self, kind, target=None, total_vnd=None, *, unique_target=False, in_stock=None, revision=None, req_id=None,
                   address=None):
         """→ (request | None, lý do). target: {"type":"product","skus":(...)} hoặc {"type":"order","order_id":...}.
@@ -1559,8 +1609,7 @@ class RequestState:
             if wg.get("request_id") != r["id"] or wg.get("evidence_turn") != r["turn"]:
                 return None, "jev_write_gate_missing"
             if r.get("semantic"):
-                from harness.request_updates import payload_revision
-                if not r.get("intent_authorized") or wg.get("payload_revision") != payload_revision(r):
+                if not self.authorized_payload(r):
                     return None, "semantic_payload_changed"
         if r["status"] == "needs_target":
             return None, "target_unresolved"
@@ -1627,6 +1676,9 @@ class RequestState:
             elif cond["type"] == "price_max" and cond.get("max_vnd") and total_vnd is not None:
                 if total_vnd > cond["max_vnd"]:
                     return None, "condition_unmet"
+            elif cond["type"] == "current_price":
+                if total_vnd is None or not revision or not revision.get("units"):
+                    return None, "condition_pending"
             elif settings.write_path_gate and cond["type"] in ("promo_active", "fee_free"):
                 ev = r.get("condition_evidence") or {}
                 if ev.get("type") != cond["type"] or ev.get("turn") != self.turn or ev.get("met") is not True:
@@ -1678,6 +1730,7 @@ class RequestState:
 
     def trace(self):
         return {"hold": self.hold, "events": list(self.events), "proposal": (self.proposal or {}).get("goal"),
+                "product_mentions": list(self.mentions),
                 **({"truncated_candidates": self.truncated} if self.truncated else {}),
                 "items": [{k: (self._target_name(v) if k in ("target", "inherit") else v) for k, v in r.items() if k != "evidence"}
                           for r in self.items[-8:]]}
@@ -1713,6 +1766,8 @@ def _said_since(src, turn):
 
 
 def _revision_changed(old, new, since_turn=None):
+    if old.get("exact_units") and sorted(map(tuple, old["units"])) != sorted(map(tuple, new.get("units") or [])):
+        return True
     ou, nu = _norm_units(old), _norm_units(new)
     if ou and nu and ou != nu:
         return True                     # giá / phân bổ KM / số đơn vị khác nội dung khách đã nghe

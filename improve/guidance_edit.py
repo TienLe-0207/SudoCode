@@ -21,6 +21,7 @@ EDIT_FIELDS = ("title", "audience", "tags", "applies_when", "exceptions", "guida
 LIST_FIELDS = ("tags", "applies_when", "exceptions", "guidance", "avoid", "examples", "counterexamples", "requires_capabilities",
                "asks_any")
 REQUIRED = ("title", "audience", "applies_when", "guidance", "examples")
+GUIDE_KINDS = ("planner_guidance", "understanding_guidance")     # 27/11: supersede / kiểm trùng theo từng loại; revise vẫn chỉ cho planner
 
 
 def _clean(field, v):
@@ -87,10 +88,10 @@ def approve(pid, by, reason="", root=None):
     """Duyệt + thay thế bản đã duyệt cũ cùng guide_id. → (prop đã duyệt, [id bị thay])."""
     prop = S.approve(pid, by, reason, root=root)
     sup = []
-    gid = prop["payload"].get("guide_id") if prop.get("kind") == "planner_guidance" else None
+    gid = prop["payload"].get("guide_id") if prop.get("kind") in GUIDE_KINDS else None
     if gid:
         for p in S.list_state("approved", root):
-            if p["id"] != pid and p.get("kind") == "planner_guidance" and p["payload"].get("guide_id") == gid:
+            if p["id"] != pid and p.get("kind") == prop["kind"] and p["payload"].get("guide_id") == gid:
                 S._move(p["id"], "rejected", by, f"thay bằng {pid} (v{prop['payload'].get('version')}) khi duyệt", root, event="supersede")
                 sup.append(p["id"])
     return prop, sup
@@ -99,6 +100,6 @@ def approve(pid, by, reason="", root=None):
 def approved_duplicates(root=None):
     seen = {}
     for p in S.list_state("approved", root):
-        if p.get("kind") == "planner_guidance":
-            seen.setdefault(p["payload"].get("guide_id"), []).append(p["id"])
-    return {g: ids for g, ids in seen.items() if g and len(ids) > 1}
+        if p.get("kind") in GUIDE_KINDS and p["payload"].get("guide_id"):
+            seen.setdefault(f'{p["kind"]}:{p["payload"]["guide_id"]}', []).append(p["id"])
+    return {g: ids for g, ids in seen.items() if len(ids) > 1}

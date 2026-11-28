@@ -192,7 +192,7 @@ PCT_RX = re.compile(r"(giam|bot|chiet khau|off|uu dai)\D{0,12}?(\d{1,2})\s*%")
 CURATIVE_RX = re.compile(r"\b(chua|dieu tri|tri)\s+(duoc\s+)?(benh|hen|tac tia|viem)|\btang tiet sua\b")
 
 
-def stance_problems(text, promos):
+def stance_problems(text, promos, goals=()):
     """CONTRACT_V2: hứa quà, mức giảm %, công dụng chữa bệnh — xét theo stance của từng vị trí (một luật phủ định chung)."""
     out = []
     if promos is not None:
@@ -201,6 +201,9 @@ def stance_problems(text, promos):
             out.append('nói chương trình quà tặng đã hết hạn như còn hiệu lực' if expired
                        else 'hứa quà tặng nhưng tool chưa xác nhận có chương trình quà tặng')
         ok_pct = {int(pr["discount_percent"]) for pr in promos.get("active") or () if pr.get("discount_percent")}
+        if set(goals or ()) & {"stale_promo", "explain_promo_expired"}:
+            # DL09 (25/11): lượt báo KM ĐÃ HẾT HẠN được nhắc đúng mức % của chính KM hết hạn đó (theo tool), không phải hứa giảm
+            ok_pct |= {int(pr["discount_percent"]) for pr in promos.get("expired") or () if pr.get("discount_percent")}
         from harness import stance
         for s, e in _committed(text, PCT_RX):
             pct = int(PCT_RX.match(stance.pfold(text), s).group(2))
@@ -270,7 +273,7 @@ def check(text, allowed_money, internal_numbers=(), forbidden_money=(), stale_mo
     if settings.contract_v2:
         problems = [] if promos is None else _promo_problems_core(text, promos)
         problems += warranty_problems_v2(text, warranty)
-        problems += stance_problems(text, promos)
+        problems += stance_problems(text, promos, goals)
         problems += commitment_problems(text, goals)
     else:
         problems = [] if promos is None else promo_problems(text, promos)

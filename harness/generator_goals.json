@@ -77,6 +77,18 @@
     "question_slot": "phone",
     "legacy_description": "Đơn đã lên nhưng chưa có số điện thoại của khách (kênh chat): xin số điện thoại và địa chỉ nhận hàng để shipper liên hệ. Không hỏi lại thông tin đã có trong KNOWN."
   },
+  "confirm_channel_claim": {
+    "description": "Nối kênh: một phiên chat (Fanpage / Zalo) đã khai đúng SĐT của cuộc gọi này nhưng chưa xác minh — hỏi khách xác nhận đó là mình (nêu kênh + tên mẫu đã hỏi), chưa dùng giá / thông tin của phiên đó cho tới khi khách xác nhận.",
+    "required_facts": {
+      "channel_claim": "object"
+    },
+    "optional_facts": {},
+    "response_requirements": [
+      "Nối kênh: một phiên chat (Fanpage / Zalo) đã khai đúng SĐT của cuộc gọi này nhưng chưa xác minh — hỏi khách xác nhận đó là mình (nêu kênh + tên mẫu đã hỏi), chưa dùng giá / thông tin của phiên đó cho tới khi khách xác nhận."
+    ],
+    "question_slot": "product_advised",
+    "legacy_description": "Hỏi khách xác nhận phiên chat kênh khác đã khai SĐT này."
+  },
   "ask_prior_contact": {
     "description": "Khách nhắc lần trao đổi Fanpage trước nhưng chưa xác minh được lịch sử: nói ngắn là chưa thấy lượt chat, xin khách nêu tên mẫu hoặc gửi lại nội dung tin nhắn/báo giá cũ để tiếp nối. Không đọc đơn, địa chỉ hay lịch sử riêng từ SĐT khách tự nêu; không đoán sản phẩm.",
     "required_facts": {},
@@ -157,57 +169,85 @@
   },
   "amend_done": {
     "description": "Tool đã sửa đúng một dòng của đơn (order.update_line xác nhận): nêu món đã bỏ / đổi, đơn hiện gồm gì, tổng mới.",
-    "required_facts": {"amend_done": "object"},
+    "required_facts": {
+      "amend_done": "object"
+    },
     "optional_facts": {},
-    "response_requirements": ["Chỉ nói đã sửa khi tool xác nhận; nêu đúng món, đơn hiện gồm gì và tổng mới."],
+    "response_requirements": [
+      "Chỉ nói đã sửa khi tool xác nhận; nêu đúng món, đơn hiện gồm gì và tổng mới."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
   "address_saved_profile": {
     "description": "v6p11: địa chỉ mới cho các đơn sau đã ghi vào hồ sơ (ghi thành công hoặc trùng giá trị đã lưu): báo đã ghi nhận.",
-    "required_facts": {"address_saved_profile": "object"},
+    "required_facts": {
+      "address_saved_profile": "object"
+    },
     "optional_facts": {},
-    "response_requirements": ["Chỉ nói đã ghi nhận khi ghi hồ sơ thành công; không nói đã cập nhật đơn nào."],
+    "response_requirements": [
+      "Chỉ nói đã ghi nhận khi ghi hồ sơ thành công; không nói đã cập nhật đơn nào."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
   "address_state_verify": {
     "description": "v6p11: khách kể đơn đã kết thúc nhưng hệ thống còn mở: không ghi, hỏi khách xác minh.",
-    "required_facts": {"address_state_verify": "object"},
+    "required_facts": {
+      "address_state_verify": "object"
+    },
     "optional_facts": {},
-    "response_requirements": ["Không nói đã đổi địa chỉ; nêu đúng mã đơn, hỏi xác minh trạng thái."],
+    "response_requirements": [
+      "Không nói đã đổi địa chỉ; nêu đúng mã đơn, hỏi xác minh trạng thái."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
   "cancel_done_handoff": {
     "description": "Đơn đã hủy bằng order.cancel trong cuộc; khách xin người xác nhận: báo đơn đã hủy và đã chuyển nhân viên xác nhận lại.",
-    "required_facts": {"cancel_done_handoff": "object"},
+    "required_facts": {
+      "cancel_done_handoff": "object"
+    },
     "optional_facts": {},
-    "response_requirements": ["Nêu đúng mã đơn đã hủy; nói đã chuyển nhân viên xác nhận; không nói đơn chưa hủy."],
+    "response_requirements": [
+      "Nêu đúng mã đơn đã hủy; nói đã chuyển nhân viên xác nhận; không nói đơn chưa hủy."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
   "doc_answer": {
     "description": "Đọc nguyên văn các câu tài liệu đã chọn (FACTS.doc_answer.sentences); unknown = true thì nói phần còn lại không có thông tin.",
-    "required_facts": {"doc_answer": "object"},
+    "required_facts": {
+      "doc_answer": "object"
+    },
     "optional_facts": {},
-    "response_requirements": ["Chỉ đọc các câu đã chọn, không thêm số liệu khác; ý không có câu nào thì nói không có thông tin."],
+    "response_requirements": [
+      "Chỉ đọc các câu đã chọn, không thêm số liệu khác; ý không có câu nào thì nói không có thông tin."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
   "cancel_done_confirm": {
     "description": "Đơn đã hủy bằng order.cancel trong cuộc; khách xin người xác nhận lần đầu: xác nhận đơn đã hủy, chỉ chuyển nhân viên khi khách đòi lại.",
-    "required_facts": {"cancel_done_confirm": "object"},
+    "required_facts": {
+      "cancel_done_confirm": "object"
+    },
     "optional_facts": {},
-    "response_requirements": ["Nêu đúng mã đơn đã hủy; không nói đã chuyển nhân viên; mời khách báo nếu vẫn cần nhân viên."],
+    "response_requirements": [
+      "Nêu đúng mã đơn đã hủy; không nói đã chuyển nhân viên; mời khách báo nếu vẫn cần nhân viên."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
   "cancel_done": {
     "description": "Tool đã hủy đơn (order.cancel xác nhận): báo đã hủy đúng mã đơn.",
-    "required_facts": {"cancel_done": "object"},
+    "required_facts": {
+      "cancel_done": "object"
+    },
     "optional_facts": {},
-    "response_requirements": ["Chỉ nói đã hủy khi tool xác nhận; nêu đúng mã đơn."],
+    "response_requirements": [
+      "Chỉ nói đã hủy khi tool xác nhận; nêu đúng mã đơn."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
@@ -569,11 +609,11 @@
     "legacy_description": null
   },
   "order_status": {
-    "description": "Nêu trạng thái và ngày giao dự kiến (estimated_delivery, dạng ngày/tháng) của đơn nếu có.",
+    "description": "Nêu trạng thái đơn từ tool; kèm sản phẩm, số lượng, giá đã đặt hoặc tổng tiền nếu có trong FACTS.orders. Giá đơn đã tạo không thay bằng báo giá hiện tại. Trường thiếu thì không suy ra. Ngày giao dự kiến viết ngày/tháng.",
     "required_facts": {},
     "optional_facts": {},
     "response_requirements": [
-      "Nêu trạng thái và ngày giao dự kiến (estimated_delivery, dạng ngày/tháng) của đơn nếu có."
+      "Nêu trạng thái đơn từ tool; kèm sản phẩm, số lượng, giá đã đặt hoặc tổng tiền nếu có trong FACTS.orders. Giá đơn đã tạo không thay bằng báo giá hiện tại. Trường thiếu thì không suy ra. Ngày giao dự kiến viết ngày/tháng."
     ],
     "question_slot": null,
     "legacy_description": "Nêu trạng thái và ngày giao dự kiến (estimated_delivery, dạng ngày/tháng) của đơn nếu có."
@@ -757,25 +797,45 @@
   },
   "exchange_hold": {
     "description": "Yêu cầu đổi biến thể của đơn đã tạo đang chờ xác nhận; nêu đúng đơn và biến thể mới theo held_exchange, hỏi khách xác nhận đổi. Không nói đã đổi hoặc hủy đơn.",
-    "required_facts": {"held_exchange.order_id": "string", "held_exchange.product": "string"},
+    "required_facts": {
+      "held_exchange.order_id": "string",
+      "held_exchange.product": "string"
+    },
     "optional_facts": {},
-    "response_requirements": ["Nêu đúng đơn và biến thể đang chờ; hỏi xác nhận đổi, không nói đã đổi hoặc hủy."],
+    "response_requirements": [
+      "Nêu đúng đơn và biến thể đang chờ; hỏi xác nhận đổi, không nói đã đổi hoặc hủy."
+    ],
     "question_slot": "confirm_order",
     "legacy_description": null
   },
   "condition_attribute_unmet": {
     "description": "Thuộc tính khách đặt làm điều kiện không có trên đúng sản phẩm theo catalog.search: báo rõ điều kiện không đạt và chưa lên đơn. Không hỏi xác nhận đặt cùng sản phẩm khi điều kiện chưa được khách rút.",
-    "required_facts": {"condition.attribute": "string", "condition.product": "string"},
+    "required_facts": {
+      "condition.attribute": "string",
+      "condition.product": "string"
+    },
     "optional_facts": {},
-    "response_requirements": ["v6p9: nêu thuộc tính theo cụm đã rà của khóa catalog (condition.attribute + condition.actual), không chép lời khách; chưa lên đơn."],
+    "response_requirements": [
+      "v6p9: nêu thuộc tính theo cụm đã rà của khóa catalog (condition.attribute + condition.actual), không chép lời khách; chưa lên đơn."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
   "condition_fact_unmet": {
     "description": "v6p12: điều kiện theo dữ kiện (promo_active: đang có giảm giá; fee_free: đổi không mất phí theo DT-03 + chênh lệch giá) chưa đạt hoặc chưa xác minh được: nói rõ lý do, chưa ghi gì. Không hứa miễn phí / giảm giá khi chưa xác minh.",
-    "required_facts": {"condition.type": "string"},
-    "optional_facts": {"condition.why": "string", "condition.order_id": "string", "condition.product": "string", "condition.price_vnd": "money", "condition.extra_vnd": "money"},
-    "response_requirements": ["v6p12: câu dựng từ kết quả đánh giá điều kiện, không chép lời khách; chưa lên đơn / chưa đổi."],
+    "required_facts": {
+      "condition.type": "string"
+    },
+    "optional_facts": {
+      "condition.why": "string",
+      "condition.order_id": "string",
+      "condition.product": "string",
+      "condition.price_vnd": "money",
+      "condition.extra_vnd": "money"
+    },
+    "response_requirements": [
+      "v6p12: câu dựng từ kết quả đánh giá điều kiện, không chép lời khách; chưa lên đơn / chưa đổi."
+    ],
     "question_slot": null,
     "legacy_description": null
   },
@@ -821,7 +881,9 @@
     "description": "Lời nhắc mẫu đã bàn trước chưa xác định được đúng sản phẩm; xin khách nêu tên mẫu hoặc gửi lại nội dung tư vấn. Chưa lên đơn và không đoán từ một mẫu còn nhớ.",
     "required_facts": {},
     "optional_facts": {},
-    "response_requirements": ["Hỏi rõ tên mẫu đã bàn, chưa lên đơn."],
+    "response_requirements": [
+      "Hỏi rõ tên mẫu đã bàn, chưa lên đơn."
+    ],
     "question_slot": "product",
     "legacy_description": null
   },
@@ -1003,5 +1065,25 @@
     ],
     "question_slot": "size",
     "legacy_description": "Bước 2: khách nêu size / màu KHÔNG có trong các biến thể của mẫu (variant_unavailable.said): nói rõ mẫu không có lựa chọn đó, nêu các giá trị đang có (variant_unavailable.options) và hỏi khách chọn một (1 câu hỏi). Không báo giá, không đoán biến thể."
+  },
+  "ask_purchase_relation": {
+    "description": "Hỏi khách muốn tiếp tục/sửa giao dịch đã có hay mua thêm một giao dịch mới.",
+    "required_facts": {},
+    "optional_facts": {},
+    "response_requirements": [
+      "Hỏi khách muốn tiếp tục/sửa giao dịch đã có hay mua thêm một giao dịch mới."
+    ],
+    "question_slot": "other",
+    "legacy_description": null
+  },
+  "confirm_callback_time": {
+    "description": "Xin xác nhận ngày giờ gọi lại chưa được cấp quyền; không nói đã hẹn.",
+    "required_facts": {},
+    "optional_facts": {},
+    "response_requirements": [
+      "Xin xác nhận ngày giờ gọi lại chưa được cấp quyền; không nói đã hẹn."
+    ],
+    "question_slot": "other",
+    "legacy_description": null
   }
 }
