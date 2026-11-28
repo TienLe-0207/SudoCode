@@ -247,6 +247,6 @@ docs/           kiến trúc, dataset, báo cáo
 | --- | --- |
 | Kiến trúc: sơ đồ, vòng lặp harness, bộ nhớ, danh sách tool, quyết định thiết kế | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | Dataset | [docs/DATASET.md](docs/DATASET.md) · [datagen/audio/README.md](datagen/audio/README.md) · gói dữ liệu `https://drive.google.com/drive/folders/1OqP_eoAHhgoh3Gt3i_pYwyz8pMPhgmx6` |
-| Báo cáo đánh giá: bảng chỉ số, so baseline, R0/R1, phân tích 19 ca sai, ASR | [docs/BAO-CAO.md](docs/BAO-CAO.md) |
+| Báo cáo đánh giá: bảng chỉ số, so baseline, R0/R1 và lý do R1 chưa tăng điểm, phân tích 10 ca sai, ASR | [docs/BAO-CAO.md](docs/BAO-CAO.md) |
 | Chạy trên Kaggle từng bước | [docs/HUONG-DAN-KAGGLE-BTC.md](docs/HUONG-DAN-KAGGLE-BTC.md) |
 | Gói cải tiến đã duyệt | [improve/packages/README.md](improve/packages/README.md) |

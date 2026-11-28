@@ -6,7 +6,7 @@ Thư mục này chứa các gói guidance **đã được người duyệt và �
 
 | Thư mục | Loại | Hash | Dùng cho |
 | --- | --- | --- | --- |
-| `understanding_guidance-82c4bae8913871bf/` | guide cho bộ hiểu DeepSeek | `82c4bae8913871bf` | R1 trên Dev (H24, 80 ca). Guide soạn từ lỗi Full R0 trên Test (H13-034, H13-076) |
+| `understanding_guidance-82c4bae8913871bf/` | guide cho bộ hiểu DeepSeek | `82c4bae8913871bf` | R1 trên Dev (H24, 80 ca) và Test (H13 r7, 86 ca). Guide soạn từ lỗi Full R0 trên Test (H13-034, H13-076) |
 
 ```text
 understanding_guidance-82c4bae8913871bf/
