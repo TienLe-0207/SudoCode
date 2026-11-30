@@ -206,13 +206,13 @@ Vòng 0 và vòng 1 dùng cùng code, model và bộ test. Chỉ khác ở gói 
 ```bash
 # R0: không nạp gói (mặc định của .env.example), chạy ở mục 5.2
 
-# R1: cùng code, model, bộ test; chỉ thêm gói đã duyệt. Đo trên Dev, cả Full và Baseline
+# R1: cùng code, model, bộ test; chỉ thêm gói đã duyệt. Đo trên Dev và Test, cả Full và Baseline
 UNDERSTANDING_GUIDANCE_DIR="$PWD/improve/packages/understanding_guidance-82c4bae8913871bf" \
-python scripts/run_suite.py --sets dataset/scenarios/dev \
+python scripts/run_suite.py --sets dataset/scenarios/dev dataset/scenarios/test \
        --configs full baseline_no_memory --router jev --generator qwen --extractor hybrid --transport mcp --tag r1 --out runs/r1
 ```
 
-So hai vòng: so `runs/r0/dev/report.json` với `runs/r1/dev/report.json` theo từng `scenario_id`, hoặc đặt hai file `summary.md` cạnh nhau. Kết quả và phân tích: [docs/BAO-CAO.md](docs/BAO-CAO.md) mục 3. Quay lui: để trống `UNDERSTANDING_GUIDANCE_DIR`.
+So hai vòng: so `runs/r0/<bộ>/report.json` với `runs/r1/<bộ>/report.json` (`<bộ>` là `dev` hoặc `test`) theo từng `scenario_id`, hoặc đặt hai file `summary.md` cạnh nhau. Kết quả và phân tích: [docs/BAO-CAO.md](docs/BAO-CAO.md) mục 3. Quay lui: để trống `UNDERSTANDING_GUIDANCE_DIR`.
 
 Soạn gói mới (feedback → nháp → người duyệt → đóng gói):
 

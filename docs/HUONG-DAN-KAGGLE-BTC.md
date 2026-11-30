@@ -119,14 +119,14 @@ Tải gói dữ liệu của nhóm rồi chạy hai bộ dev/test:
     --tag r0 --out /kaggle/working/out/r0
 ```
 
-Vòng R1 (đo trên Dev, cả Full và Baseline, gói đã duyệt nằm sẵn trong repo):
+Vòng R1 (đo trên Dev và Test, cả Full và Baseline, gói đã duyệt nằm sẵn trong repo):
 
 ```python
 os.environ["UNDERSTANDING_GUIDANCE_DIR"] = "/kaggle/working/repo/improve/packages/understanding_guidance-82c4bae8913871bf"
-!python scripts/run_suite.py --sets dataset/scenarios/dev \
+!python scripts/run_suite.py --sets dataset/scenarios/dev dataset/scenarios/test \
     --configs full baseline_no_memory --router jev --generator qwen --extractor hybrid --transport mcp \
     --tag r1 --out /kaggle/working/out/r1
-!grep -c '"package_hash": "82c4bae8913871bf"' /kaggle/working/out/r1/dev/full.jsonl   # phải bằng số dòng của file
+!for s in dev test; do f=/kaggle/working/out/r1/$s/full.jsonl; echo "$s: $(grep -c '"package_hash": "82c4bae8913871bf"' $f) / $(wc -l < $f)"; done   # hai số phải bằng nhau
 ```
 
 Chi tiết gói và cách kiểm: [improve/packages/README.md](../improve/packages/README.md).

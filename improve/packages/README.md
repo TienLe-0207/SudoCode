@@ -34,9 +34,9 @@ python scripts/run_suite.py --sets dataset/scenarios/dev dataset/scenarios/test 
        --configs full baseline_no_memory --router jev --generator qwen --extractor hybrid --transport mcp \
        --tag r0 --out runs/r0
 
-# R1: nạp gói đã duyệt, chạy lại đúng bộ Dev
+# R1: nạp gói đã duyệt, chạy lại đúng hai bộ đó
 UNDERSTANDING_GUIDANCE_DIR="$PWD/improve/packages/understanding_guidance-82c4bae8913871bf" \
-python scripts/run_suite.py --sets dataset/scenarios/dev \
+python scripts/run_suite.py --sets dataset/scenarios/dev dataset/scenarios/test \
        --configs full baseline_no_memory --router jev --generator qwen --extractor hybrid --transport mcp \
        --tag r1 --out runs/r1
 ```
@@ -55,20 +55,21 @@ Giữ mặc định `UG_MAX=1` (tối đa một guide mỗi lượt) và `UG_ALL
 - **Trong trace:** mọi dòng của R1 có `"guidance": {"package_hash": "82c4bae8913871bf", "used": [...]}`. `used` liệt kê guide được gửi ở lượt đó.
 
 ```bash
-grep -c '"package_hash": "82c4bae8913871bf"' runs/r1/dev/full.jsonl   # phải bằng số dòng
-wc -l < runs/r1/dev/full.jsonl
+for s in dev test; do f=runs/r1/$s/full.jsonl; echo "$s: $(grep -c '"package_hash": "82c4bae8913871bf"' $f) / $(wc -l < $f)"; done   # hai số phải bằng nhau
 ```
 
 ## So R0 và R1
 
-So `runs/r0/dev/report.json` với `runs/r1/dev/report.json`, hoặc đặt hai file `summary.md` cạnh nhau. Kết quả trong báo cáo:
+So `runs/r0/<bộ>/report.json` với `runs/r1/<bộ>/report.json`, hoặc đặt hai file `summary.md` cạnh nhau. Kết quả trong báo cáo ([docs/BAO-CAO.md](../../docs/BAO-CAO.md) mục 3):
 
-| Chỉ số (Dev, 80 ca) | Full R0 | Full R1 | Baseline R0 | Baseline R1 |
+| Bộ / cấu hình | TSR R0 → R1 | Hỏi lại R0 → R1 | Dùng đúng ngữ cảnh R0 → R1 | Báo sai giá/KM R0 → R1 |
 | --- | ---: | ---: | ---: | ---: |
-| TSR | 77/80 | 77/80 | 71/80 | 71/80 |
-| Tỷ lệ hỏi lại | 1/19 | 1/19 | 9/24 | 9/25 |
-| Tỷ lệ dùng đúng ngữ cảnh | 62/74 | 62/74 | 13/74 | 13/74 |
-| Báo sai giá và khuyến mãi | 3/86 | 5/82 | 11/88 | 11/85 |
+| Dev · Full | 77/80 → 77/80 | 1/19 → 1/19 | 62/74 → 62/74 | 3/86 → 5/82 |
+| Dev · Baseline | 71/80 → 71/80 | 9/24 → 9/25 | 13/74 → 13/74 | 11/88 → 11/85 |
+| Test · Full | 67/86 → 67/86 | 2/42 → 4/41 | 38/38 → 38/38 | 16/120 → 15/116 |
+| Test · Baseline | 50/86 → 51/86 | 33/77 → 31/76 | 1/38 → 1/38 | 12/94 → 12/97 |
+
+Guide soạn từ lỗi của Test, nên R1 trên Test là kiểm hồi quy trên dữ liệu đã dùng để soạn guide. Ca có bằng chứng guide sửa đúng lượt: H13-034 (chuyển sang đạt ở cả Full và Baseline).
 
 Số chạy lại có thể lệch nhẹ ở vài lượt vì model qua API không tất định hoàn toàn dù đặt nhiệt độ 0.
 
