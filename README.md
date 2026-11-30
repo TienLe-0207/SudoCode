@@ -225,12 +225,7 @@ python scripts/guidance_loop.py package --kind understanding_guidance --root run
 
 ## 6. Web demo
 
-```bash
-python -m pip install -r requirements-ui.txt
-python -m streamlit run ui/dashboard.py
-```
-
-Mở tab **Demo C.6**. Cuộc thứ nhất: tư vấn, báo giá và khuyến mãi, khách hẹn hỏi người nhà. Cuộc thứ hai: Call Brief hiện lên, agent tiếp nối và chốt đơn. Trên Kaggle: gắn Secret `UI_PASSWORD` rồi chạy `python -u kaggle/ui_dashboard.py`.
+Web demo có kịch bản hai cuộc gọi C.6, Call Brief và dòng thời gian bộ nhớ. Cách mở trên laptop hoặc Kaggle: [mục 9](#9-mở-giao-diện-ui-trên-laptop-hoặc-kaggle).
 
 ## 7. Cấu trúc repo
 
@@ -257,3 +252,102 @@ docs/           kiến trúc, dataset, báo cáo
 | Báo cáo đánh giá: bảng chỉ số, so baseline, R0/R1 và lý do R1 chưa tăng điểm, phân tích 10 ca sai, ASR | [docs/BAO-CAO.md](docs/BAO-CAO.md) |
 | Chạy trên Kaggle từng bước | [docs/HUONG-DAN-KAGGLE-BTC.md](docs/HUONG-DAN-KAGGLE-BTC.md) |
 | Gói cải tiến đã duyệt | [improve/packages/README.md](improve/packages/README.md) |
+
+## 9. Mở giao diện (UI) trên laptop hoặc Kaggle
+
+| Cách | Cần có | Qwen3-4B |
+| --- | --- | --- |
+| **9.1. Kaggle** (không cài gì trên máy) | GPU T4, 3 Secrets | chạy ngay trên Kaggle |
+| **9.2. Laptop + Qwen trên Kaggle** | khóa DeepSeek, TypeSafe; một notebook Kaggle GPU T4 | gọi qua tunnel có khóa |
+| **9.3. Laptop, không có Qwen** | khóa DeepSeek, TypeSafe | tắt, chỉ để xem; UI ghi rõ "khác cấu hình đo" |
+
+Dùng bản clone sạch của repo và **không giải nén `runs.tar.gz`** (mục 5.1) vào bản này. UI đối chiếu code với bản freeze cũ trong `runs/freeze/` nếu có; code lệch thì nút **Bắt đầu cuộc gọi mới** bị khóa.
+
+### 9.1. Kaggle
+
+1. Tạo notebook, chọn **Accelerator: GPU T4 x2** và **Internet: On**.
+2. **Add-ons → Secrets**: thêm và gắn vào notebook `DEEPSEEK_API_KEY`, `TYPESAFE_API_KEY`, `UI_PASSWORD` (mật khẩu tự đặt, ít nhất 8 ký tự). Thiếu một trong ba thì script dừng.
+3. Chạy cell sau ở chế độ tương tác, không dùng **Save & Run All**:
+
+   ```python
+   !git clone https://github.com/buidong941-ship-it/SudoCode.git /kaggle/working/repo
+   !cd /kaggle/working/repo && cp .env.example .env && python -u kaggle/ui_dashboard.py
+   ```
+
+   Script tự cài Streamlit và vLLM, bật Qwen3-4B rồi mở UI qua Cloudflare Tunnel. Lần đầu cần chờ cài vLLM và tải model.
+4. Khi cell in `Link: https://….trycloudflare.com`, mở link và nhập `UI_PASSWORD`. Giữ cell chạy trong lúc dùng; dừng cell để tắt UI. Mỗi lần chạy lại có link mới.
+5. Dữ liệu UI mất khi phiên Kaggle tắt. Muốn giữ thì bấm **Chuẩn bị dữ liệu UI để tải về** ở thanh bên, rồi **Tải ui_data.zip**.
+
+### 9.2. Laptop, Qwen chạy trên Kaggle
+
+**Bước 1. Bật Qwen trên Kaggle.** Tạo notebook GPU T4 x2, bật Internet, để **Private** và không chia sẻ output vì output có khóa truy cập. Không cần Secrets. Chạy:
+
+```python
+!git clone https://github.com/buidong941-ship-it/SudoCode.git /kaggle/working/repo
+!cd /kaggle/working/repo && python -u kaggle/qwen_tunnel.py
+```
+
+Chờ cell in `QWEN_BASE_URL` và `QWEN_API_KEY`. Giữ cell chạy.
+
+**Bước 2. Cài trên laptop** (chỉ làm lần đầu). Windows PowerShell:
+
+```powershell
+git clone https://github.com/buidong941-ship-it/SudoCode.git
+cd SudoCode
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements-ui.txt
+Copy-Item .env.example .env
+```
+
+Mở `.env`, điền `DEEPSEEK_API_KEY` và `TYPESAFE_API_KEY`. Trên macOS/Linux, dùng `python3 -m venv .venv`, `source .venv/bin/activate` và `cp .env.example .env` cho các lệnh tương ứng.
+
+**Bước 3. Mở UI** trong cùng cửa sổ terminal. Thay hai giá trị bằng kết quả ở bước 1:
+
+```powershell
+$env:PYTHONIOENCODING = 'utf-8'
+$env:RUN_PROFILE = 'local'
+$env:QWEN_BASE_URL = 'https://….trycloudflare.com/v1'
+$env:QWEN_API_KEY = '<khóa in trên Kaggle>'
+Remove-Item Env:UI_QWEN -ErrorAction SilentlyContinue
+python -m streamlit run ui/dashboard.py --server.address 127.0.0.1
+```
+
+macOS/Linux:
+
+```bash
+export RUN_PROFILE=local QWEN_BASE_URL='https://….trycloudflare.com/v1' QWEN_API_KEY='<khóa in trên Kaggle>'
+unset UI_QWEN
+python -m streamlit run ui/dashboard.py --server.address 127.0.0.1
+```
+
+Mở <http://127.0.0.1:8501>. Đặt `QWEN_BASE_URL` bằng biến môi trường như trên, vì giá trị trong `.env` bị `profiles/local.env` ghi đè. Nhấn `Ctrl+C` để tắt UI. Độ trễ qua tunnel không so được với số trong báo cáo.
+
+### 9.3. Laptop, không có Qwen
+
+Cài như bước 2 của mục 9.2, rồi chạy:
+
+```powershell
+$env:PYTHONIOENCODING = 'utf-8'
+$env:RUN_PROFILE = 'local'
+$env:UI_QWEN = 'off'
+python -m streamlit run ui/dashboard.py --server.address 127.0.0.1
+```
+
+macOS/Linux: `RUN_PROFILE=local UI_QWEN=off python -m streamlit run ui/dashboard.py --server.address 127.0.0.1`
+
+### 9.4. Dùng UI
+
+1. Kiểm thanh bên có dòng **Sẵn sàng tiếp nhận cuộc gọi** và không báo thiếu khóa API.
+2. **Demo C.6:** chọn chạy tới cuộc 2 rồi bấm **Chạy demo từ đầu**. Cuộc 1 tư vấn, báo giá và khuyến mãi, khách hẹn hỏi người nhà. Cuộc 2 (3 ngày sau) hiện Call Brief, không hỏi lại thông tin cũ và chốt đơn. Nút này xóa bộ nhớ của **Khách demo** đang chọn trước khi chạy.
+3. **Cuộc gọi:** bấm **Bắt đầu cuộc gọi mới**, nhập lời khách, rồi bấm **Kết thúc cuộc gọi** để lưu phiên. Gọi lại cùng SĐT để xem Call Brief.
+4. **Bộ nhớ:** xem dòng thời gian của khách. Đổi **Chế độ** ở thanh bên để so có bộ nhớ với baseline.
+
+| Hiện tượng | Cách xử lý |
+| --- | --- |
+| Thanh bên báo `code lệch freeze`, nút gọi bị khóa | Chạy từ một bản clone sạch khác, không có `runs/` |
+| Thiếu khóa API | Laptop: điền `.env` rồi khởi động lại UI. Kaggle: kiểm Secrets đã gắn vào notebook |
+| Lỗi kết nối Qwen | Kiểm cell Kaggle còn chạy; link đổi thì đặt lại `QWEN_BASE_URL`, `QWEN_API_KEY` và khởi động lại UI. Hoặc dùng mục 9.3 |
+| Kaggle không in link | Kiểm Internet và GPU T4; xem `/kaggle/working/streamlit.log`, `vllm_tunnel.log` và `cloudflared_ui.log` (cùng thư mục) |
+| Cổng 8501 đang được dùng trên laptop | Thêm `--server.port 8502` và mở <http://127.0.0.1:8502> |
