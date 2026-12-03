@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from pathlib import Path
 
 JOB = {}   # ĐIỀN BỞI scripts/kaggle_job.py: {"job", "suite_args": [...], "needs_qwen": bool, "env": {...}}
 
@@ -83,7 +84,7 @@ def run(cmd, env, limit=None):
 
 
 def main():
-    global DEADLINE
+    global DEADLINE, REPO
     os.makedirs(OUT, exist_ok=True)
     json.dump(JOB, open(os.path.join(OUT, "job.json"), "w"), ensure_ascii=False, indent=2)
     src, tar = find_repo()
@@ -92,6 +93,10 @@ def main():
         shutil.copytree(src, REPO)
     else:
         os.makedirs(REPO); tarfile.open(tar).extractall(REPO)
+    if not os.path.isfile(os.path.join(REPO, "run_eval.py")) and os.path.isfile(os.path.join(REPO, "repo", "run_eval.py")):
+        REPO = os.path.join(REPO, "repo")
+    for script in Path(REPO).rglob("*.sh"):
+        script.write_bytes(script.read_bytes().replace(b"\r\n", b"\n"))
     log(f"repo → {REPO} (từ {src or tar})")
     ov = os.path.join(REPO, "kaggle", "jobs", f"{JOB.get('job')}.json")
     if os.path.exists(ov):
