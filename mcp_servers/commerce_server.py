@@ -88,6 +88,8 @@ def _tools():
         sch = {**sch, "properties": {**sch["properties"], "line_sku": order_ext.LINE_SKU_PROP}}
         out["order.update"] = (lambda **a: order_ext.order_update(mt, **a), desc + " line_sku: tham số riêng tùy chọn của nhóm.", sch)
     from harness import order_ext
+    out['order.update_payment'] = (lambda **a: order_ext.order_update_payment(mt, **a),
+                                   'Tool riêng: cập nhật thanh toán của đúng đơn chưa giao thuộc khách.', order_ext.PAYMENT_SCHEMA)
     _, desc, sch = out['order.update']
     sch = {**sch, 'properties': {**sch['properties'], 'new_address': order_ext.ADDRESS_PROP}}
     out['order.update'] = (lambda **a: order_ext.order_update(mt, **a), desc, sch)

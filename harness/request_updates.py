@@ -17,7 +17,7 @@ def revision(requests, updates=None):
 
 
 def payload_revision(request):
-    state = {key: request.get(key) for key in ("kind", "lines", "condition", "selection", "on_unavailable", "callback_at", "existing_order_id", "transaction_relation", "additional")}
+    state = {key: request.get(key) for key in ("kind", "lines", "line_change", "condition", "selection", "on_unavailable", "callback_at", "existing_order_id", "transaction_relation", "additional")}
     if not request.get("selection"):
         state["target"] = request.get("target")
     return hashlib.sha256(json.dumps(state, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
@@ -395,6 +395,8 @@ def prepare(session, understanding, requests):
                     plan.update({k: part.get(k) for k in ("address_scope", "address_scope_span", "order_state_claim", "order_state_span")})
                 if settings.write_path_gate and kind in ("exchange", "return"):
                     plan.update(mode=part.get("mode") or "unclear", mode_span=part.get("mode_span") or "")
+                    if kind == "exchange":
+                        plan["line_change"] = copy.deepcopy(part.get("line_change") or [])
                 if kind != "callback" and plan["target"] and plan["target"].get("type") != "order":
                     plan["error"] = "order_target"
                 continue
@@ -402,7 +404,9 @@ def prepare(session, understanding, requests):
                 if not plan["lines"]:
                     plan["lines"] = [{"sku": sku, "qty": 1} for sku in session.cart]
                 target = requests.refmap.get(part.get("target_ref")) or {}
-                matches = [x for x in plan["lines"] if _parent(x["sku"]) in target.get("skus", ())]
+                target_parents = {_parent(sku) for sku in target.get("skus", ())}
+                exact = [x for x in plan["lines"] if x["sku"] in target.get("skus", ())]
+                matches = exact or [x for x in plan["lines"] if _parent(x["sku"]) in target_parents]
                 operation = part.get("operation")
                 if operation != "add" and len(matches) != 1:
                     plan["error"] = "cart_line_unresolved"
@@ -577,6 +581,8 @@ def apply(requests, session, u, gate, turn):
     """Áp quyết định trên đúng trạng thái đã xét; không đọc lại ý khách bằng regex."""
     from harness.request_state import ACTIVE, ORDER_KINDS
     requests.turn_act = (u.get("response") or {}).get("act")
+    if requests.turn_act in ("decline", "defer") or any(x.get("kind") == "exchange" for x in u.get("withdrawn") or []):
+        requests.exchange_choices = {}
     if u.get("error") or (u.get("ambiguity") or {}).get("level") == "needs_clarification":
         requests.hold = "understanding_error" if u.get("error") else "ambiguous_turn"
         return
@@ -630,6 +636,12 @@ def apply(requests, session, u, gate, turn):
                 if why == "deferred" and old:
                     requests._withdraw(old["kind"], turn, "deferred", req_id=rid)
                 if why == "ask_info":
+                    changes = plan.get("line_change") or []
+                    target = plan.get("target") or {}
+                    if (target.get("type") == "order" and len(changes) == 1
+                            and (not changes[0].get("target_ref") or requests.refmap.get(changes[0]["target_ref"]) == target)):
+                        choices = requests.__dict__.setdefault("exchange_choices", {})
+                        choices[target["order_id"]] = {"turn": turn, **copy.deepcopy(changes[0])}
                     requests._event("op_ask_info", kind=plan["kind"], id=rid)      # chỉ trả lời câu hỏi, không mở yêu cầu ghi
                 else:
                     requests.op_gate = {"why": why, "kind": plan["kind"]}

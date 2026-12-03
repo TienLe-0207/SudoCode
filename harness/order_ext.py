@@ -123,6 +123,31 @@ def order_status(mt, order_id=None, customer_phone=None):
                                 for order in result.get('orders') or []]}
 
 
+def order_update_payment(mt, order_id, customer_phone, payment, on=None):
+    """Tool riêng: đổi cách thanh toán của đúng đơn chưa giao, không tạo lại đơn hoặc tính lại khuyến mãi."""
+    if payment not in ("COD", "bank", "momo", "zalopay"):
+        return {"error": "invalid_payment"}
+    order = mt._ORDERS.get(order_id)
+    if not order or not customer_phone or order.get("customer_phone") != customer_phone:
+        return {"error": "order_not_found"}
+    if order.get("status") not in EDITABLE:
+        return {"error": "order_not_editable", "status": order.get("status")}
+    if payment == "COD" and order["total_vnd"] > 10000000:
+        return {"error": "cod_limit_exceeded", "limit_vnd": 10000000, "total_vnd": order["total_vnd"]}
+    if order.get("payment") != payment:
+        order.setdefault("amendments", []).append({"on": on or mt.REF, "action": "update_payment",
+                                                   "before": order.get("payment"), "payment": payment})
+        order["payment"] = payment
+    return {"order_id": order_id, "status": "updated", "payment": payment,
+            "needs_confirmation_call": payment == "COD" and order["total_vnd"] > 2000000}
+
+
+PAYMENT_SCHEMA = {"type": "object", "additionalProperties": False, "properties": {
+    "order_id": {"type": "string"}, "customer_phone": {"type": "string", "minLength": 1},
+    "payment": {"type": "string", "enum": ["COD", "bank", "momo", "zalopay"]},
+    "on": {"type": "string", "format": "date"}}, "required": ["order_id", "customer_phone", "payment"]}
+
+
 def order_update(mt, order_id, action, new_variant_sku=None, reason=None, on=None, line_sku=None, new_address=None):
     """v6p15 (24/11, duyệt): order.update của BTC + tham số RIÊNG tùy chọn `line_sku` (DIEU-CHINH-DE mục 3: được thêm tham số).
     Không có line_sku/new_address → gọi đúng mt.order_update (cùng kết quả mock, mục 10). Có line_sku → đổi size / sản phẩm cho ĐÚNG đơn vị đó
@@ -139,6 +164,9 @@ def order_update(mt, order_id, action, new_variant_sku=None, reason=None, on=Non
             mt._ADDRESS_UPDATES[order_id] = new_address.strip()
             if order_id in mt._ORDERS:
                 mt._ORDERS[order_id]['address'] = new_address.strip()
+                order = mt._ORDERS[order_id]
+                order['estimated_delivery'] = mt._eta(order['created_on'], new_address.strip())
+                return {**result, 'address': new_address.strip(), 'estimated_delivery': order['estimated_delivery']}
             return {**result, 'address': new_address.strip()}
         return result
     if not line_sku:

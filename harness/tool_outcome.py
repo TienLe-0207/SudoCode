@@ -6,7 +6,7 @@ có hiệu lực hay chưa — không coi là thất bại để tạo lại, c�
 Một đơn cùng SKU/ngày tìm thấy sau đó KHÔNG chứng minh correlation với lời gọi lỗi, nên module này không đối soát.
 """
 
-WRITE_TOOLS = ("order.create", "order.update", "schedule.callback", "handoff.transfer")
+WRITE_TOOLS = ("order.create", "order.update", "order.update_payment", "schedule.callback", "handoff.transfer")
 TRANSPORT_ERRORS = ("tool_exception", "timeout")
 
 
@@ -20,6 +20,9 @@ def _str(v):
 
 # Dấu hiệu thành công theo response của từng tool. Tool không có trong bảng: đọc dữ liệu, không lỗi là có dữ liệu.
 _SUCCESS = {
+    "order.update_payment": lambda a, r: r.get("order_id") == a.get("order_id") and r.get("status") == "updated"
+                                        and a.get("payment") in ("COD", "bank", "momo", "zalopay")
+                                        and r.get("payment") == a["payment"],
     "order.create": lambda a, r: _str(r.get("order_id")) and r.get("status") == "created" and _money(r.get("total_vnd")),
     "order.update": lambda a, r: r.get("order_id") == a.get("order_id") and r.get("status") in ("pickup_scheduled", "updated")
                                  and (a.get("action") is None or r.get("action") == a.get("action"))

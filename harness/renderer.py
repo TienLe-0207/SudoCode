@@ -69,6 +69,10 @@ def _ref_check(goal, F, tool_log, call_log):
                    and r.get("action") in ("return", "exchange_size", "exchange_product")
                    and all(u.get(k) in (None, 0) or u.get(k) == r.get(k) for k in ("refund_vnd", "extra_payment_vnd", "fee_vnd")),
                    call_log)
+    if goal == "payment_updated":
+        update = F.get("payment_update") or {}
+        return got("order.update_payment", lambda r, a: r.get("order_id") == update.get("order_id")
+                   and r.get("payment") == update.get("payment"))
     if goal == "address_updated":
         ids = set((F.get("address_update") or {}).get("orders") or [])
         done = {(c.get("args") or {}).get("order_id") for c in _confirmed(tool_log, "order.update")

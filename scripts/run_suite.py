@@ -97,7 +97,7 @@ def llm_failures(trace):
         for line in open(trace, encoding="utf-8"):
             r = json.loads(line)
             fb = " ".join(str(x) for x in ((r.get("router") or {}).get("fallback"), (r.get("extractor") or {}).get("fallback")) if x)
-            if (r.get("guardrail") or {}).get("action") == "llm_error_template" or \
+            if (r.get("understanding") or {}).get("error") or (r.get("guardrail") or {}).get("action") == "llm_error_template" or \
                     any(s in fb for s in ("Connection", "Timeout", "APIStatusError", "InternalServerError", "JSONDecodeError")):
                 bad += 1
     except FileNotFoundError:

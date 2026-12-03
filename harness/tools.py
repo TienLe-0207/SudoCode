@@ -20,7 +20,7 @@ _spec = importlib.util.spec_from_file_location("mock_tools", os.path.join(settin
 mt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mt)
 
-DATED = {"inventory.check", "pricing.get_quote", "pricing.quote_order", "order.create", "order.update",
+DATED = {"inventory.check", "pricing.get_quote", "pricing.quote_order", "order.create", "order.update", "order.update_payment",
          "order.update_line", "order.cancel"}            # v6p8: tool riêng của nhóm (harness/order_ext.py, cờ ORDER_EXT_TOOLS)
 
 
@@ -53,6 +53,9 @@ class ToolBox:
                     res = connection("commerce").call(name, args)
                 except McpToolError as e:
                     res = {"error": "tool_exception", "detail": str(e)}
+            elif name == 'order.update_payment':
+                from harness import order_ext
+                res = order_ext.order_update_payment(mt, **args)
             elif name == 'order.status':
                 from harness import order_ext
                 res = order_ext.order_status(mt, **args)

@@ -133,6 +133,7 @@ def state_for(t):
              for k, v in s.reqs.refmap.items() if k not in ("CART", "ALL")]
     reqs = [_request_context(t, r) for r in t.pending_requests()]
     reqs += [{"id": x, "kind": {"X_CANCEL": "cancel", "X_COMPLETE_ADDRESS": "complete_address_of_created_order",
+                                "X_COMPLETE_PAYMENT": "complete_payment_of_created_order",
                                 "X_AMEND_ORDER": "amend_lines_of_created_order",
                                 "X_ASK_ORDER_ADDRESS": "ask_address_of_created_order"}[x], "status": "open",
               **({"amend": P.amend_view(t)} if x == "X_AMEND_ORDER" else {})}
@@ -355,6 +356,7 @@ def options(t):
                                                    "Tool: handoff.transfer.",
                                        "X_COMPLETE_ADDRESS": "THỰC HIỆN: bổ sung địa chỉ khách vừa đọc cho đơn VỪA tạo trong cuộc. "
                                                              "Tool: order.update.",
+                                       "X_COMPLETE_PAYMENT": "THỰC HIỆN: cập nhật cách thanh toán khách vừa chọn cho đúng đơn vừa tạo bằng COD mặc định. Tool: order.update_payment.",
                                        "X_AMEND_ORDER": "THỰC HIỆN: khách bỏ / đổi một món của đơn VỪA tạo trong cuộc; tool không sửa riêng "
                                                         "từng dòng đơn → chuyển yêu cầu sửa đơn (mã đơn, món bị bỏ / đổi, món giữ lại) sang "
                                                         "nhân viên rồi kết thúc lượt; đơn chưa thay đổi. Tool: handoff.transfer.",
@@ -563,6 +565,9 @@ def run(c, decider=None):
     t = P.Turn(c)
     t.reuse_quotes = True              # patch cuối 13/11: dùng lại view báo giá đã đọc trong lượt; trần tool cứng; nghĩa vụ phản hồi giỏ
     t.decisions = []
+    if "X_COMPLETE_PAYMENT" in t.extra_requests() and settings.b2_max_tool_calls >= 2:
+        t.run("read_order", why="payment_completion_order")
+        t.run("commit_request", "X_COMPLETE_PAYMENT", why="payment_completion_order")
     completion = getattr(s.reqs, "completion", None) or {}
     if (completion.get("via") == "answer_address" and "X_COMPLETE_ADDRESS" in t.extra_requests()
             and settings.b2_max_tool_calls >= 2):

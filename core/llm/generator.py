@@ -431,6 +431,11 @@ def render_offline(plan):
         elif g == "order_partial":
             codes = ', '.join(o['order_id'] for o in F['partial_orders'])
             out.append(f"Dạ em đã tạo các đơn {codes}; phần còn lại chưa tạo được, em cần kiểm tra lại ạ.")
+        elif g == "payment_updated":
+            update = F["payment_update"]
+            method = {"COD": "thanh toán khi nhận hàng (COD)", "bank": "chuyển khoản ngân hàng",
+                      "momo": "ví MoMo", "zalopay": "ví ZaloPay"}[update["payment"]]
+            out.append(f"Dạ em đã cập nhật đơn {update['order_id']} sang {method} ạ.")
         elif g == "order_created":
             o = F["order"]; out.append(f"Dạ em đã lên đơn {o['order_id']} cho {h}, tổng {_vnd(o['total_vnd'])}"
                                        + (f", dự kiến giao ngày {_dm(o['estimated_delivery'])}" if o.get("estimated_delivery") else "")

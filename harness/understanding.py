@@ -204,6 +204,15 @@ Hợp đồng giao dịch có cấu trúc:
   Bỏ một món và giữ món khác là edit_cart, không phải withdrawn place_order. Đổi size/màu của draft không phải exchange.
 - request_id chọn ID trong pending khi tiếp tục/sửa/rút đúng yêu cầu; null nếu yêu cầu mới hoặc chưa xác định.
 - Địa chỉ/COD chỉ bổ sung vào yêu cầu đang chờ; không lặp lại điều kiện cũ trong câu hiện tại. Code giữ điều kiện gốc.
+  Khi lượt hiện tại chỉ cung cấp địa chỉ/thanh toán, condition=null; không chép điều kiện hoặc span từ lịch sử vào yêu cầu mới.
+  Khi khách mua lại cùng SKU sau một đơn trước đó và lời hiện tại yêu cầu một giao dịch mua mới, dùng relation=additional,
+  new_request=true; không đổi trạng thái đơn cũ chỉ dựa vào lời kể của khách. Nhắc lại đơn cũ hoặc bổ sung giao hàng vẫn là reconfirm.
+  Đổi size/màu của đơn đã tạo: câu hỏi phí có thể là inquiry nhưng vẫn giữ đúng dòng và size/màu MỚI trong lines.
+  Lượt sau khách yêu cầu thực hiện thì là commit cho chính đề nghị đổi trước đó; không tự đoán biến thể khi có nhiều đề nghị.
+  Phân biệt mong muốn giao sớm với điều kiện tạm hoãn mua. Khách đã chốt và dặn thời gian giao thì không biến thành time
+  nếu khách không nói chỉ mua khi đáp ứng thời hạn; nếu khách đặt điều kiện thời hạn thì phải giữ điều kiện để kiểm chứng.
+  Hỏi shop có hỗ trợ một cách thanh toán không là asks=cod/payment_method, không phải thuộc tính của sản phẩm.
+  Chỉ ghi condition=attribute cho khóa thuộc tính thực sự của catalog; lời xác nhận đặt sau câu hỏi COD không giữ một điều kiện thuộc tính giả.
   Khách thực sự sửa/bỏ điều kiện: condition_changed=true, condition chứa điều kiện mới hoặc type=none để bỏ rõ ràng.
 - on_unavailable: chỉ khi khách chỉ dẫn rõ nhánh xử lý khi hết biến thể, {action: cancel, evidence: nguyên văn chỉ dẫn hủy}.
   Phủ định màu cũ không tự thành hủy đơn. Không hứa đã hủy khi tool chỉ nhận ticket.
@@ -324,11 +333,13 @@ refs.previous_address = true.
 
 PICK_PROMPT = """
 13) product_mention: {"span","kind","refs"} khi khách gọi TÊN riêng một mẫu / hãng / dòng sản phẩm (kể cả nói sai, phiên âm theo
-   tiếng Việt) mà tên đó KHÔNG có trong ứng viên P#. span = cụm NGUYÊN VĂN khách nói; refs = mọi mã C# trong DANH MỤC mà tên khách
+   tiếng Việt), kể cả khi ứng viên P# đã có tên tương tự. span = cụm NGUYÊN VĂN khách nói; refs = mọi mã C# trong DANH MỤC mà tên khách
    gọi khớp (đúng hãng / dòng / phần tên riêng); kind: model = khách nhắm MỘT mẫu cụ thể; line = tên chung của nhiều mẫu (một hãng,
    một dòng, hoặc phần tên mà nhiều mẫu cùng có); none = không gọi tên riêng nào.
    Nhóm hàng chung chung để nhờ tư vấn ("máy lọc không khí nào tốt", "có giày nào rẻ") → kind=none (đó là consult).
    Không đoán: tên không khớp mẫu nào → refs=[].
+   Giữ đúng hãng, dòng và phiên bản khách gọi. Tên dòng chung có nhiều model phải trả đủ các model khớp, kind=line;
+   chưa có căn cứ chọn riêng một model thì không chọn theo thứ tự danh mục hoặc sản phẩm đang được gợi ý.
 """
 
 CONSULT_PROMPT = """
@@ -912,6 +923,9 @@ def understand(text, today, recent, summary="", asked=None, state_ctx=None, _fee
     ug_state = UG.select("on_state", text, state_ctx, asked) if _ug is None and UG.enabled() else None
     ug_used = _ug if _ug is not None else ug_state
     red = Redactor()                                     # API ngoài: che SĐT / địa chỉ, khôi phục span sau khi trả về
+    from core.pii import ner_enabled, ner_preload
+    if ner_enabled() and not ner_preload():
+        raise RuntimeError("address_ner_unavailable: cannot preserve address/payment boundaries")
     safe = red.redact({"text": text, "recent": recent[-6:], "summary": summary or "", "state": state_ctx or {}})
     prompt = (_STATIC + (CONSULT_PROMPT if settings.b2_two_tier else "") + (ADDRESS_SCOPE_PROMPT if settings.address_scope_gate else "")
               + (WRITE_PATH_PROMPT if settings.write_path_gate else "")
@@ -1091,6 +1105,8 @@ def _retry_reasons(res, refs_ok, hold_type, meta):
     khi mọi mục mua / thêm giỏ đều có dòng hàng với mã ứng viên hợp lệ và tên sản phẩm nguyên văn; (2) số lượng có căn cứ không
     nguyên văn trong câu. Trả danh sách lý do (để gửi lại model) hoặc []."""
     out = []
+    if any(d.get("why") == "condition_span_not_in_text" for d in meta.get("dropped", [])):
+        out.append("condition.span phải nguyên văn trong câu hiện tại; lượt chỉ bổ sung địa chỉ/thanh toán không lặp điều kiện từ lịch sử")
     if any(d.get("why") == "identity_qualifier_mismatch" for d in meta.get("dropped", [])):
         out.append("Phiên bản trong product_mentions.qualifiers phải khớp tên SKU trong danh mục; không thay bằng mẫu kế nhiệm")
     if any(d.get("why") == "multiple_choices_in_line" for d in meta.get("dropped", [])):

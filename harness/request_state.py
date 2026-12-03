@@ -1257,6 +1257,33 @@ class RequestState:
         return [o for o in known_orders(s) if o['order_id'] in linked | created
                 and o.get('status') not in ('cancelled', 'returned', 'delivered', 'shipped')]
 
+    def payment_completion_for(self, s):
+        """Lựa chọn thanh toán hiện tại phải thuộc đúng một đơn vừa tạo bằng COD mặc định."""
+        u = getattr(s, "u_turn", None) or {}
+        payment = (u.get("slots") or {}).get("payment")
+        if (self.hold or self.write_hold or getattr(s, "proxy_caller", False) or u.get("error")
+                or (u.get("ambiguity") or {}).get("level") == "needs_clarification"
+                or set(u.get("safety") or ()) & {"proxy_claim", "asks_other_customer", "prompt_injection"}
+                or payment not in ("COD", "bank", "momo", "zalopay")):
+            return None
+        observations = [o for o in u.get("observations") or [] if o.get("slot") == "payment"]
+        if len(observations) != 1 or observations[0].get("stance") != "chosen" or observations[0].get("subject", "self") != "self":
+            return None
+        if any(r.get("new_request") or r.get("condition") or r.get("condition_changed") or r.get("total_quantity") or r.get("on_unavailable")
+               for r in u.get("request_items") or []):
+            return None
+        orders = self.address_orders(s)
+        cont = getattr(s, "order_continuation", None) or {}
+        if cont.get("turn") == s.turn_no:
+            orders = [o for o in orders if o["order_id"] == cont["order_id"]]
+        if len(orders) != 1:
+            return None
+        order = next((o for o in getattr(s, "orders_created", ()) if o["order_id"] == orders[0]["order_id"]), None)
+        if (not order or order.get("status") != "created" or order.get("payment_src") != "default"
+                or not self._single_purpose(s, u, ("place_order",), self._order_parents([order]))):
+            return None
+        return {"order_id": order["order_id"], "value": payment, "src": f"customer:t{s.turn_no}"}
+
     def completion_for(self, s):
         """Binding bổ sung địa chỉ còn hiệu lực ở lượt này cho đúng một đơn vừa tạo còn thiếu địa chỉ, hoặc None."""
         cb = self.completion
@@ -1703,6 +1730,8 @@ class RequestState:
         if detail:
             r["outcome"] = detail
         self._event("settled", id=r["id"], status=r["status"])
+        if r["kind"] == "exchange" and status == "confirmed_success":
+            self.__dict__.get("exchange_choices", {}).pop((r.get("target") or {}).get("order_id"), None)
         if settings.planner_variant == "b2_jev" and r["kind"] == "place_order" and status != "confirmed_failure" \
                 and not (detail or {}).get("continuation_of"):
             self._orders_changed(r)                             # V48: tiếp tục / bổ sung đơn đã có không phải đơn mới

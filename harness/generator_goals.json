@@ -555,6 +555,14 @@
     "question_slot": null,
     "legacy_description": "Chào theo tên, nhắc ngày gọi trước + sản phẩm + giá đã báo; nếu brief.need có thì nhắc ngắn nhu cầu đó (vd 'cho phòng 25m²'). Có brief.blocker thì hỏi khách đã trao đổi xong chưa / còn băn khoăn gì. Nhắc tối đa 2–3 thông tin, không đọc lại cả hồ sơ."
   },
+  "payment_updated": {
+    "description": "Xác nhận cách thanh toán đã cập nhật cho đúng mã đơn theo kết quả tool.",
+    "required_facts": {"payment_update.order_id": "string", "payment_update.payment": "string"},
+    "optional_facts": {},
+    "response_requirements": ["Chỉ xác nhận cập nhật thanh toán sau khi tool thành công, nêu mã đơn và phương thức thực tế."],
+    "question_slot": null,
+    "legacy_description": null
+  },
   "order_created": {
     "description": "Xác nhận mã đơn và tổng tiền; chỉ nêu ngày giao khi facts cung cấp. Không hỏi xác nhận đặt lại.",
     "required_facts": {

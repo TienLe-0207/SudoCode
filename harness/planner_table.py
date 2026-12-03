@@ -724,8 +724,15 @@ def _doc_answer(text, why, sku=None, order_date=None, about=None, memo=None):
     if sku:
         # câu hỏi thông số: truy hồi theo tên mẫu; chỉ giữ đoạn nhắc đúng hãng hoặc đúng mã mẫu (bảng thông số ghi theo SKU)
         brand = A.fold(par.get("brand") or "")
-        hits = A.knowledge.search(name + " " + text, k=6, order_date=order_date)
-        hits = [h for h in hits if (brand and brand in A.fold(h["text"])) or (par.get("sku") and par["sku"] in h["text"])][:3]
+        anchored = A.knowledge.search(par["sku"], k=6, order_date=order_date)
+        hits = anchored + A.knowledge.search(name + " " + text, k=6, order_date=order_date)
+        exact = [h for h in hits if par["sku"] in h["text"]]
+        related = [h for h in hits if brand and brand in A.fold(h["text"]) and h not in exact]
+        hits = []
+        for hit in exact + related:
+            if hit not in hits:
+                hits.append(hit)
+        hits = hits[:3]
     else:
         hits = A.knowledge.search(text, k=6, order_date=order_date)
     # DL07 (25/11): câu có backtick là ghi chú cho người soạn tài liệu (tên trường code, vd `attributes.warranty_months`) → không đọc cho khách

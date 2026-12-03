@@ -677,11 +677,13 @@ class CallSession:
                 if target and (self.u_turn.get("product_mentions") or any(
                         d.get('slot') == 'product_mention' for d in self.u_turn.get('meta', {}).get('dropped', []))):
                     self.turn_mentioned = list(dict.fromkeys(m["sku"] for m in self.u_turn["product_mentions"]))
-                if settings.pick_by_name and target and not self.turn_mentioned and (self.u_turn.get('ambiguity') or {}).get('level') != 'needs_clarification':
+                if settings.pick_by_name and target and (self.u_turn.get('ambiguity') or {}).get('level') != 'needs_clarification':
                     # S2 v6p13: tên khách gọi khớp đúng MỘT mẫu catalog → mẫu được nhắc của lượt (cùng chỗ parser ghi)
                     picked = (self.u_turn.get("name_pick") or {}).get("skus") or []
                     if len(picked) == 1:
                         self.turn_mentioned = list(picked)
+                    elif len(picked) > 1 and (self.u_turn.get("name_pick") or {}).get("kind") == "line":
+                        self.turn_mentioned = []
                 if target and settings.doc_answer and DOC_PREFETCH_ASKS & set(self.u_turn.get("asks") or []):
                     # DL03 (25/11): câu hỏi chính sách / khác → chọn câu tài liệu song song với planner; kết quả vào bảng nhớ của
                     # lượt (P1), planner dùng lại khi cùng prompt, khác prompt thì gọi riêng (một lời gọi thừa)
@@ -1997,8 +1999,7 @@ class CallSession:
                 facts.setdefault("quote", quotes[0])          # đổi giá / biến thể / số lượng: báo lại đúng giá hiện tại
             goals = self._blocked_goals("place_order", facts, ["confirm_order"])
             return (["cart_total"] + goals) if "cart" in facts and goals == ["confirm_order"] else goals
-        if settings.jev_write_gate and req.get("semantic") and (
-                not payment_term.get("value") or payment_term.get("src") == "default"):
+        if settings.jev_write_gate and req.get("semantic") and not payment_term.get("value"):
             req["revision"] = {**(req.get("revision") or {}), **rev, "exact_units": True}
             self._why("order_payment_required", req["id"])
             return (["cart_total"] if "cart" in facts else []) + ["ask_payment"]
@@ -2061,7 +2062,8 @@ class CallSession:
             facts["order_error"] = err
             return ["order_failed"]
         rec = {"order_id": r["order_id"], "sku": new[0], "skus": list(new), "lines": olines, "total_vnd": r["total_vnd"],
-               "price_vnd": units[0][1], "payment": payment, "address": args.get("address"), "status": "created",
+               "price_vnd": units[0][1], "payment": payment, "payment_src": payment_term.get("src"),
+               "address": args.get("address"), "status": "created",
                **({"estimated_delivery": r["estimated_delivery"]} if r.get("estimated_delivery") else {})}
         rec["request_id"] = req["id"]
         rec["request_lines"] = __import__("copy").deepcopy(req.get("lines") or [])

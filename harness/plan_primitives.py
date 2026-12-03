@@ -242,6 +242,8 @@ class Turn:
             out.append("X_CANCEL")
         from core.config import settings
         if settings.planner_variant == "b2_jev":
+            if s.reqs.payment_completion_for(s):
+                out.append("X_COMPLETE_PAYMENT")
             if s.reqs.completion_for(s):                     # V48: địa chỉ đã gắn cho đúng một đơn vừa tạo còn thiếu địa chỉ
                 out.append("X_COMPLETE_ADDRESS")
         elif self.c.slots.get("address") and s.reqs.done_orders_ok() and any(not o.get("address") for o in s.orders_created) \
@@ -1282,6 +1284,10 @@ def _commit_request(t, req_ref, ref):
         a["done"] = True
         return {"status": "ok", "goals": ["amend_handoff"], "terminal": True,
                 "result": {"via": "handoff", "order_id": a["order_id"], "order_changed": False}}
+    if req_ref == "X_COMPLETE_PAYMENT":
+        n = len(c.goals)
+        c.goals += [g for g in _complete_payment(t) if g not in c.goals]
+        return {"status": "ok" if "payment_updated" in c.goals[n:] else "blocked", "goals": c.goals[n:]}
     if req_ref == "X_COMPLETE_ADDRESS":
         if "X_COMPLETE_ADDRESS" not in t.extra_requests():
             return {"status": "blocked", "missing": ["created_order_missing_address"]}
@@ -1410,13 +1416,14 @@ def _exchange_variant(t, o):
     if other:
         return A.find_variant(other[0], c.text, None, None) or other[0], "exchange_product", None
     slots = (s.u_turn or {}).get("slots") or {}
-    color = slots.get("color")
+    proposed = (getattr(s.reqs, "exchange_choices", None) or {}).get(o["order_id"], {})
+    color = slots.get("color") or proposed.get("color")
     if ov and color and color != ov["color"]:
-        size = str(slots.get("size") or ov["size"]).upper()
+        size = str(slots.get("size") or proposed.get("size") or ov["size"]).upper()
         new_sku = next((v["variant_sku"] for v in parent["variants"]
                         if str(v["size"]).upper() == size and v["color"] == color), None)
         return (new_sku, "exchange_product", None) if new_sku else (None, None, "variant")
-    size = ((s.u_turn or {}).get("slots") or {}).get("size") or s.pending_size
+    size = slots.get("size") or proposed.get("size") or s.pending_size
     if not size:
         return None, None, "new_size"
     size = str(size).upper()
@@ -2431,6 +2438,36 @@ def _clarify(t, req_ref, ref):
     return {"status": "ok", "goals": c.goals[n:], "terminal": True}
 
 
+def _complete_payment(t):
+    from harness import tool_outcome
+    s, c = t.s, t.c
+    completion = s.reqs.payment_completion_for(s)
+    if not completion:
+        return []
+    oid, payment = completion["order_id"], completion["value"]
+    current = next((o for o in t.orders or [] if o["order_id"] == oid), None)
+    if not current or current.get("status") != "created":
+        return ["contract_error"]
+    key = (oid, "update_payment", payment)
+    unresolved = s.__dict__.setdefault("unresolved_updates", set())
+    if key in unresolved:
+        return ["contract_error"]
+    args = {"order_id": oid, "customer_phone": (s.customer or {}).get("phone") or s.phone,
+            "payment": payment}
+    result = s.tools.call("order.update_payment", **args)
+    outcome = tool_outcome.classify({"name": "order.update_payment", "args": args, "result": result})["status"]
+    if outcome == "unresolved":
+        unresolved.add(key)
+    if outcome != "confirmed_success":
+        return ["contract_error"]
+    order = next(o for o in s.orders_created if o["order_id"] == oid)
+    order.update(payment=payment, payment_src=completion["src"])
+    s.known["payment"] = payment
+    current["payment"] = payment
+    c.facts["payment_update"] = {"order_id": oid, "payment": payment}
+    return ["payment_updated"]
+
+
 def _complete_address(t):
     """V48: bổ sung địa chỉ cho ĐÚNG MỘT đơn vừa tạo trong cuộc còn thiếu địa chỉ, theo binding bổ sung (khách trả lời câu hỏi địa
     chỉ đã gửi cho đơn đó, lượt một mục đích). Không sửa địa chỉ đã có, không ghi nhiều đơn, không đọc địa chỉ mức lượt / known.
@@ -2465,6 +2502,9 @@ def _complete_address(t):
     if st != "confirmed_success":
         return ["contract_error"]
     o["address"] = address
+    if res.get("estimated_delivery"):
+        o["estimated_delivery"] = res["estimated_delivery"]
+        s.known["estimated_delivery"] = res["estimated_delivery"]
     done_par = {par(k) for k in (o.get("skus") or [o["sku"]])}
     for x in s.reqs.active("place_order"):
         if x.get('semantic') and x.get('existing_order_id') != o['order_id']:
@@ -2813,7 +2853,7 @@ def step_cost(t, action, rq, tg):
             return 1                                              # có thể tra order.status để xác định đơn / phiên bản chính sách
         return 0                                                  # attribute (catalog) / other (khối chung / no_info)
     if action == "commit_request":
-        if rq in ("X_CANCEL", "X_COMPLETE_ADDRESS", "X_AMEND_ORDER", "X_ASK_ORDER_ADDRESS"):
+        if rq in ("X_CANCEL", "X_COMPLETE_ADDRESS", "X_COMPLETE_PAYMENT", "X_AMEND_ORDER", "X_ASK_ORDER_ADDRESS"):
             return 1
         r = t.request(rq)
         return 3 if (r or {}).get("kind") == "place_order" else 1
