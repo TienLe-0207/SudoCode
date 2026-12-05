@@ -1,3 +1,4 @@
 # Chỉ cho giao diện demo (ui/app.py) — tách khỏi requirements.txt của core
 -r requirements.txt
 streamlit>=1.46
+faster-whisper>=1.0      # ô "Lời khách từ audio" trong ui/dashboard.py (CPU, model small int8)

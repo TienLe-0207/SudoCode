@@ -342,6 +342,7 @@ macOS/Linux: `RUN_PROFILE=local UI_QWEN=off python -m streamlit run ui/dashboard
 1. Kiểm thanh bên có dòng **Sẵn sàng tiếp nhận cuộc gọi** và không báo thiếu khóa API.
 2. **Demo C.6:** chọn chạy tới cuộc 2 rồi bấm **Chạy demo từ đầu**. Cuộc 1 tư vấn, báo giá và khuyến mãi, khách hẹn hỏi người nhà. Cuộc 2 (3 ngày sau) hiện Call Brief, không hỏi lại thông tin cũ và chốt đơn. Nút này xóa bộ nhớ của **Khách demo** đang chọn trước khi chạy.
 3. **Cuộc gọi:** bấm **Bắt đầu cuộc gọi mới**, nhập lời khách, rồi bấm **Kết thúc cuộc gọi** để lưu phiên. Gọi lại cùng SĐT để xem Call Brief.
+   Lời khách cũng nhận được từ audio: ở khung **Lời khách từ audio** dưới ô chat, tải file (`.wav/.mp3/.m4a/.flac/.ogg/.webm`) hoặc ghi âm trực tiếp, bấm **Nhận dạng giọng nói** (faster-whisper `small` trên CPU, đổi bằng `UI_ASR_MODEL`), sửa lời nếu cần rồi bấm **Gửi thành 1 lượt** hoặc **Gửi mỗi dòng 1 lượt**. Lần đầu cần Internet để tải model.
 4. **Bộ nhớ:** xem dòng thời gian của khách. Đổi **Chế độ** ở thanh bên để so có bộ nhớ với baseline.
 
 | Hiện tượng | Cách xử lý |
